@@ -6,7 +6,10 @@ use serde::{
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{fmt, io::Write};
+use std::{
+    fmt,
+    io::{self, Write},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,7 +177,10 @@ impl Event {
             deliver_tick: self.get("deliver_tick")?,
         })
     }
-    pub fn check_shape(&self) -> Result<()> {
+    pub fn check_shape(&self, schema: u32) -> Result<()> {
+        if !matches!(schema, 1 | 2) {
+            return Err("unsupported tape schema".into());
+        }
         let mut keys: Vec<&str> = match (self.what.as_str(), self.why.as_str()) {
             ("header", "configuration") => vec![
                 "schema",
@@ -187,6 +193,33 @@ impl Event {
                 "acceptors",
             ],
             ("advance", "tick") => vec![],
+            ("arm_crash", "completed_effects") if schema == 2 => {
+                vec!["node", "incarnation", "input_id", "completed_results"]
+            }
+            ("spawn", "node") if schema == 2 => {
+                vec!["node", "incarnation", "input_id", "abandoned_desires"]
+            }
+            ("crash", "node") if schema == 2 => {
+                vec![
+                    "node",
+                    "incarnation",
+                    "input_id",
+                    "abandoned_desires",
+                    "cut",
+                ]
+            }
+            ("recover", "node") if schema == 2 => vec![
+                "node",
+                "incarnation",
+                "previous_incarnation",
+                "model",
+                "outcome",
+                "reason",
+                "save_count",
+                "save_prefix_sha256",
+                "input_id",
+                "abandoned_desires",
+            ],
             ("spawn" | "crash", "node") => vec!["node"],
             ("recover", "node") => vec!["node", "model"],
             ("partition", "message") => vec!["from", "to", "until"],
@@ -242,6 +275,26 @@ impl Event {
                 ));
             }
         };
+        if schema == 2 {
+            if matches!(
+                self.what.as_str(),
+                "dispatch" | "desire" | "close" | "attempt" | "result"
+            ) {
+                keys.push("incarnation");
+            }
+            if (matches!(self.what.as_str(), "attempt" | "result") && self.why == "send")
+                || (matches!(self.what.as_str(), "arrive" | "dispatch" | "drop")
+                    && self.why == "message")
+            {
+                keys.push("from_incarnation");
+            }
+            if matches!(self.what.as_str(), "arrive" | "dispatch") && self.why == "message" {
+                keys.push("to_incarnation");
+            }
+            if self.what == "result" && self.why == "commit" {
+                keys.push("classification");
+            }
+        }
         keys.sort_unstable();
         let actual: Vec<&str> = self.fields.keys().map(String::as_str).collect();
         if actual != keys {
@@ -304,6 +357,7 @@ pub struct Recorder {
     output: Box<dyn Write>,
     rows: Vec<Event>,
     failed: bool,
+    schema: Option<u32>,
 }
 impl Recorder {
     pub fn new(output: Box<dyn Write>) -> Self {
@@ -311,6 +365,7 @@ impl Recorder {
             output,
             rows: Vec::new(),
             failed: false,
+            schema: None,
         }
     }
     pub fn rows(&self) -> &[Event] {
@@ -321,7 +376,12 @@ impl Recorder {
             return Err("recorder already failed; execution cannot continue".into());
         }
         row.seq = self.rows.len() as u64;
-        row.check_shape()?;
+        let schema = if row.what == "header" {
+            row.get("schema")?
+        } else {
+            self.schema.ok_or("recording requires a header")?
+        };
+        row.check_shape(schema)?;
         let mut bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         // A complete flushed row is the simulator commitment point, not fsync.
@@ -334,12 +394,30 @@ impl Recorder {
             return Err(format!("recording stopped before effect projection: {e}"));
         }
         self.rows.push(row);
+        self.schema = Some(schema);
         Ok(())
     }
 }
 
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Bind a recovery to the exact ordered local prefix without copying that prefix.
+pub fn save_prefix_hash(records: &[Value]) -> String {
+    struct DigestWriter(Sha256);
+    impl Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, records).expect("serialize local Value records");
+    format!("{:x}", writer.0.finalize())
 }
 pub fn encode(rows: &[Event]) -> Vec<u8> {
     let mut bytes = Vec::new();

@@ -8,12 +8,13 @@ use std::{collections::BTreeSet, fs, io};
 // implement Paxos nor consult an inhabitant/replay to decide the expected report.
 struct Script {
     rules: Vec<Rule>,
-    crashed: bool,
 }
+#[derive(Clone)]
 struct Rule {
     trigger: Trigger,
     answer: Vec<Desire>,
 }
+#[derive(Clone)]
 enum Trigger {
     Client(Value),
     Peer(i32, Value),
@@ -63,12 +64,6 @@ impl Node for Script {
                 }
             }
         }
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }
 fn send(to: i32, message: Value) -> Desire {
@@ -143,16 +138,18 @@ fn simulator_with_ticks(
         specs,
         vec![NodeId(0), NodeId(1), NodeId(2)],
     );
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
-    for (node, rules) in scripts.into_iter().enumerate() {
-        sim.spawn(
-            NodeId(node as i32),
-            Box::new(Script {
-                rules,
-                crashed: false,
-            }),
-        )
-        .unwrap();
+    let nodes = scripts.len();
+    let mut sim = Simulator::new(header, Box::new(io::sink()), move |spec, saves| {
+        if !saves.is_empty() {
+            return Err("evidence scripts cannot restore durable records".into());
+        }
+        Ok(Box::new(Script {
+            rules: scripts[spec.node.0 as usize].clone(),
+        }))
+    })
+    .unwrap();
+    for node in 0..nodes {
+        sim.spawn(NodeId(node as i32)).unwrap();
     }
     sim
 }
@@ -1782,4 +1779,324 @@ fn attempt_choice_relations_separate_exact_same_value_and_competing_values() {
         a["slot_witnessed_values"],
         json!([choice(&r, 0, [3, 0], "y")["id"]])
     );
+}
+
+fn receipt_memory_history(refresh: bool, announce: bool) -> (Vec<Event>, usize, usize) {
+    let ballot = [1, 0];
+    let specs = (0..4)
+        .map(|node| {
+            let mut spec = spec(node, 4);
+            spec.config["contract"] = json!("replacement-without-borrowed-memory/1");
+            spec
+        })
+        .collect();
+    let mut sim = simulator(
+        specs,
+        vec![
+            vec![
+                Rule::client("claim", vec![commit(0, "x")]),
+                Rule::client("announce", vec![send(2, chosen(0, ballot, "x"))]),
+            ],
+            vec![
+                Rule::client(
+                    "first",
+                    vec![
+                        save(promised(ballot)),
+                        save(acceptance(0, ballot, "x")),
+                        send(0, accepted(0, ballot, "x")),
+                        send(2, accepted(0, ballot, "x")),
+                    ],
+                ),
+                Rule::client("refresh", vec![send(0, accepted(0, ballot, "x"))]),
+            ],
+            vec![
+                Rule::client(
+                    "persist",
+                    vec![save(promised(ballot)), save(acceptance(0, ballot, "x"))],
+                ),
+                Rule::client(
+                    "second",
+                    vec![
+                        send(0, accepted(0, ballot, "x")),
+                        send(2, accepted(0, ballot, "x")),
+                    ],
+                ),
+                Rule::client("claim", vec![commit(0, "x")]),
+            ],
+            vec![],
+        ],
+    );
+    trigger(&mut sim, 1, "first");
+    trigger(&mut sim, 2, "persist");
+    sim.run(1).unwrap();
+    let receipt_boundary = sim.rows().len();
+    trigger(&mut sim, 2, "second");
+    if refresh {
+        trigger(&mut sim, 1, "refresh");
+    }
+    sim.run(2).unwrap();
+    trigger(&mut sim, 0, "claim");
+    if announce {
+        trigger(&mut sim, 0, "announce");
+        sim.run(3).unwrap();
+    }
+    let claim_boundary = sim.rows().len();
+    trigger(&mut sim, 2, "claim");
+    sim.finalize("horizon").unwrap();
+    (sim.rows().to_vec(), receipt_boundary, claim_boundary)
+}
+
+fn retained_memory_boundary(rows: &[Event], boundary: usize, node: i32) -> Vec<Event> {
+    // Schema one witnesses a retained process, not a replacement factory.
+    // Insert its legal lifecycle between complete turns, as in the review tape.
+    let mut crash = rows
+        .iter()
+        .find(|row| row.what == "spawn" && row.fields["node"] == node)
+        .unwrap()
+        .clone();
+    crash.when = rows[boundary - 1].when;
+    crash.who = "bench".into();
+    crash.what = "crash".into();
+    crash.why = "node".into();
+    let mut recovery = crash.clone();
+    recovery.what = "recover".into();
+    recovery
+        .fields
+        .insert("model".into(), json!("retained_state"));
+    let mut result = rows.to_vec();
+    result.splice(boundary..boundary, [crash, recovery]);
+    for (seq, row) in result.iter_mut().enumerate() {
+        row.seq = seq as u64;
+    }
+    result
+}
+
+fn memory_report(name: &str, rows: &[Event]) -> Value {
+    let bytes = tape::encode(rows);
+    let result = examine(&bytes);
+    assert!(result["world"]["error"].is_null(), "{result}");
+    assert_eq!(result["world"]["valid_rows"], rows.len());
+    assert_eq!(result["source_sha256"], tape::hash(&bytes));
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/replacement-evidence/account-memory");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join(format!("{name}.jsonl")), bytes).unwrap();
+    fs::write(
+        directory.join(format!("{name}.report.json")),
+        serde_json::to_vec_pretty(&result).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        directory.join(format!("{name}.human.txt")),
+        quorum::paxos_account::human(&result),
+    )
+    .unwrap();
+    result
+}
+
+fn memory_path<'a>(claim: &'a Value, kind: &str) -> &'a Value {
+    array(claim, "ballot_paths")
+        .iter()
+        .find(|path| path["kind"] == kind)
+        .expect("specified received-evidence alternative")
+}
+
+#[test]
+fn unsupported_recovery_cannot_join_mixed_receipts_but_keeps_historical_leaves() {
+    let (original, boundary, _) = receipt_memory_history(false, false);
+    let rows = retained_memory_boundary(&original, boundary, 0);
+    let r = memory_report("mixed-receipts", &rows);
+    let c = claim(&r, 0, "commit", 0, "x");
+    propositions(c, "indeterminate", "indeterminate");
+    let gap = json!([format!("recovery:0:{}", boundary + 2)]);
+    for name in ["local_basis", "transitive_support"] {
+        assert_eq!(c[name]["gaps"], gap);
+        assert_eq!(
+            c[name]["reason"],
+            "receiver_memory_crosses_unsupported_recovery"
+        );
+    }
+    let path = memory_path(c, "accepted_quorum");
+    let receipts: Vec<_> = array(path, "members")
+        .iter()
+        .flat_map(|member| array(member, "receipts"))
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for receipt in &receipts {
+        assert_eq!(receipt["durable_support"]["verdict"], "established");
+        let line = receipt["dispatch_line"].as_u64().unwrap() as usize;
+        if line < boundary {
+            assert_eq!(receipt["receiver_memory"]["gaps"], gap);
+        } else {
+            assert!(receipt.get("receiver_memory").is_none());
+        }
+    }
+    let dispatches: Vec<_> = receipts
+        .iter()
+        .map(|receipt| receipt["dispatch_line"].as_u64().unwrap() as usize)
+        .collect();
+    assert!(dispatches.iter().any(|line| *line < boundary));
+    assert!(dispatches.iter().any(|line| *line > boundary + 2));
+    cited(&c["local_basis"], "support", &dispatches);
+    let saves = lines(&rows, |row| {
+        is(row, "result", "save", "record", &acceptance(0, [1, 0], "x"))
+    });
+    cited(&c["transitive_support"], "support", &saves);
+    certificate(&r, &rows, 0, [1, 0], "x");
+}
+
+#[test]
+fn fresh_quorum_ignores_old_receipts_even_from_the_same_acceptor() {
+    let (original, boundary, _) = receipt_memory_history(true, false);
+    let rows = retained_memory_boundary(&original, boundary, 0);
+    let r = memory_report("fresh-quorum-with-old-receipt", &rows);
+    let c = claim(&r, 0, "commit", 0, "x");
+    propositions(c, "established", "established");
+    assert_eq!(c["local_basis"]["gaps"], json!([]));
+    assert_eq!(c["transitive_support"]["gaps"], json!([]));
+    let path = memory_path(c, "accepted_quorum");
+    let first_acceptor = array(path, "members")
+        .iter()
+        .find(|member| member["acceptor"] == 1)
+        .unwrap();
+    let receipts = array(first_acceptor, "receipts");
+    assert_eq!(receipts.len(), 2);
+    let old = receipts
+        .iter()
+        .find(|receipt| receipt.get("receiver_memory").is_some())
+        .unwrap();
+    let fresh = receipts
+        .iter()
+        .find(|receipt| receipt.get("receiver_memory").is_none())
+        .unwrap();
+    for name in ["local_basis", "transitive_support"] {
+        assert!(!array(&c[name], "support").contains(&old["dispatch_line"]));
+        assert!(array(&c[name], "support").contains(&fresh["dispatch_line"]));
+    }
+    obligation(&r, "receiver_conformance", Some(0), "indeterminate");
+    certificate(&r, &rows, 0, [1, 0], "x");
+}
+
+#[test]
+fn uncrashed_receipt_memory_and_other_actors_and_earlier_judgments_are_preserved() {
+    let (original, boundary, _) = receipt_memory_history(false, false);
+    let uncrashed = memory_report("uncrashed-control", &original);
+    for node in [0, 2] {
+        propositions(
+            claim(&uncrashed, node, "commit", 0, "x"),
+            "established",
+            "established",
+        );
+    }
+    let mixed_rows = retained_memory_boundary(&original, boundary, 0);
+    let mixed = memory_report("unaffected-actor-mixed", &mixed_rows);
+    let unrelated_rows = retained_memory_boundary(&original, boundary, 3);
+    let unrelated = memory_report("unrelated-recovery-control", &unrelated_rows);
+    propositions(
+        claim(&unrelated, 0, "commit", 0, "x"),
+        "established",
+        "established",
+    );
+    assert_eq!(
+        claim(&mixed, 2, "commit", 0, "x"),
+        claim(&unrelated, 2, "commit", 0, "x")
+    );
+    let unaffected = |r: &Value| {
+        array(r, "obligations")
+            .iter()
+            .filter(|p| p["subject"]["node"] == 2)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unaffected(&mixed), unaffected(&unrelated));
+    let prefix = memory_report("before-recovery-prefix", &original[..boundary]);
+    let earlier = |r: &Value| {
+        array(r, "obligations")
+            .iter()
+            .filter(|p| {
+                p["subject"]["node"].is_number()
+                    && p["boundary_line"].as_u64().unwrap() <= boundary as u64
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(!earlier(&prefix).is_empty());
+    assert_eq!(earlier(&mixed), earlier(&prefix));
+    assert_eq!(mixed["choices"], uncrashed["choices"]);
+    assert_eq!(mixed["choices"], prefix["choices"]);
+}
+
+#[test]
+fn fresh_chosen_path_survives_an_indeterminate_old_receipt_quorum() {
+    let (original, boundary, _) = receipt_memory_history(false, true);
+    let rows = retained_memory_boundary(&original, boundary, 2);
+    let r = memory_report("fresh-chosen-alternative", &rows);
+    let c = claim(&r, 2, "commit", 0, "x");
+    propositions(c, "established", "established");
+    assert_eq!(c["local_basis"]["reason"], "matching_received_chosen");
+    assert_eq!(c["local_basis"]["gaps"], json!([]));
+    assert_eq!(c["transitive_support"]["gaps"], json!([]));
+    let old = memory_path(c, "accepted_quorum");
+    assert_eq!(old["local_basis"]["verdict"], "indeterminate");
+    assert_eq!(
+        old["local_basis"]["gaps"],
+        json!([format!("recovery:2:{}", boundary + 2)])
+    );
+    let fresh = memory_path(c, "chosen");
+    assert_eq!(fresh["local_basis"]["verdict"], "established");
+    assert_eq!(fresh["transitive_support"]["verdict"], "established");
+}
+
+#[test]
+fn old_chosen_receipt_requires_receiver_memory_but_its_sender_proof_does_not() {
+    let (original, _, boundary) = receipt_memory_history(false, true);
+    let rows = retained_memory_boundary(&original, boundary, 2);
+    let r = memory_report("chosen-receiver-memory", &rows);
+    let c = claim(&r, 2, "commit", 0, "x");
+    propositions(c, "indeterminate", "indeterminate");
+    let path = memory_path(c, "chosen");
+    let gap = json!([format!("recovery:2:{}", boundary + 2)]);
+    assert_eq!(path["local_basis"]["gaps"], gap);
+    assert_eq!(path["transitive_support"]["gaps"], gap);
+    let sender = array(&r, "observations")
+        .iter()
+        .find(|o| o["id"] == path["sender_knowledge_id"])
+        .unwrap();
+    assert_eq!(sender["boundary_line"], path["source"]["attempt_line"]);
+    assert_eq!(sender["transitive_support"]["verdict"], "established");
+    assert_eq!(sender["transitive_support"]["gaps"], json!([]));
+    let saves = lines(&rows, |row| {
+        is(row, "result", "save", "record", &acceptance(0, [1, 0], "x"))
+    });
+    cited(&path["transitive_support"], "support", &saves);
+}
+
+#[test]
+fn chosen_sender_memory_gap_stays_at_original_admission_and_preserves_other_paths() {
+    let (original, boundary, _) = receipt_memory_history(false, true);
+    let rows = retained_memory_boundary(&original, boundary, 0);
+    let r = memory_report("chosen-sender-memory", &rows);
+    let c = claim(&r, 2, "commit", 0, "x");
+    // This receiver has its own complete quorum, independent of the sender.
+    propositions(c, "established", "established");
+    assert_eq!(c["transitive_support"]["gaps"], json!([]));
+    let path = memory_path(c, "chosen");
+    let gap = json!([format!("recovery:0:{}", boundary + 2)]);
+    assert_eq!(path["local_basis"]["verdict"], "established");
+    assert_eq!(path["local_basis"]["gaps"], json!([]));
+    assert_eq!(path["transitive_support"]["verdict"], "indeterminate");
+    assert_eq!(path["transitive_support"]["gaps"], gap);
+    let sender = array(&r, "observations")
+        .iter()
+        .find(|o| o["id"] == path["sender_knowledge_id"])
+        .unwrap();
+    assert_eq!(sender["node"], 0);
+    assert_eq!(sender["boundary_line"], path["source"]["attempt_line"]);
+    assert_eq!(sender["local_basis"]["gaps"], gap);
+    assert_eq!(sender["transitive_support"]["gaps"], gap);
+    let saves = lines(&rows, |row| {
+        is(row, "result", "save", "record", &acceptance(0, [1, 0], "x"))
+    });
+    cited(&path["transitive_support"], "support", &saves);
+    cited(&sender["transitive_support"], "support", &saves);
 }

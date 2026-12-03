@@ -15,6 +15,14 @@ pub fn human(report: &Value) -> String {
     ] {
         field(&mut text, label, report.get(key), 0);
     }
+    if report.get("protocol_contract").is_some() {
+        field(
+            &mut text,
+            "Protocol contract",
+            report.get("protocol_contract"),
+            0,
+        );
+    }
     section(&mut text, "World", report.get("world"));
     section(&mut text, "Coverage", report.get("coverage"));
     section(

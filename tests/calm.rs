@@ -80,7 +80,23 @@ fn calm_has_one_campaign_then_choice_before_knowledge_and_two_learning_paths() {
             json!({"type":"prepare","ballot":[1,0],"from_slot":0})
         );
     }
-    assert_eq!(projection.answers[&campaign].desires.len(), 3);
+    let campaign_answer = &projection.answers[&campaign].desires;
+    assert_eq!(campaign_answer.len(), 4);
+    assert_eq!(
+        campaign_answer[0].1,
+        Desire::Save {
+            record: json!({"record":"campaign_reserved","ballot":[1,0]})
+        }
+    );
+    let reservation = rows
+        .iter()
+        .find(|row| {
+            row.what == "result"
+                && row.why == "save"
+                && row.fields["record"]["record"] == "campaign_reserved"
+        })
+        .unwrap();
+    assert!(reservation.seq < prepares[0].seq);
     let promises = messages(rows, "result", "promise");
     assert_eq!(promises.len(), 3);
     for (row, node) in promises.iter().zip(0..3) {
@@ -263,7 +279,7 @@ fn calm_has_one_campaign_then_choice_before_knowledge_and_two_learning_paths() {
         rows.iter()
             .filter(|row| row.what == "result" && row.why == "save")
             .count(),
-        12
+        13
     );
     assert_eq!(
         rows.iter()

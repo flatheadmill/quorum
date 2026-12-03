@@ -6,8 +6,16 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) struct Ballot(pub u64, pub NodeId);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) enum Contract {
+    #[serde(rename = "replacement-without-borrowed-memory/1")]
+    Replacement,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<Contract>,
     pub acceptors: BTreeSet<NodeId>,
     pub learners: BTreeSet<NodeId>,
     pub proposers: BTreeSet<NodeId>,
@@ -62,6 +70,9 @@ pub(super) enum Message {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub(super) enum Record {
+    CampaignReserved {
+        ballot: Ballot,
+    },
     Promised {
         from_slot: Slot,
         ballot: Ballot,
@@ -133,19 +144,27 @@ fn role_set(raw: &Value, field: &str) -> Result<BTreeSet<NodeId>, String> {
 }
 
 pub(super) fn config(node: NodeId, raw: &Value) -> Result<Config, String> {
-    let raw = object(
-        raw,
-        &[
-            "acceptors",
-            "learners",
-            "proposers",
-            "active_proposer",
-            "from_slot",
-            "initial_round",
-            "initial_state",
-        ],
-        "Config",
-    )?;
+    let mut fields = vec![
+        "acceptors",
+        "learners",
+        "proposers",
+        "active_proposer",
+        "from_slot",
+        "initial_round",
+        "initial_state",
+    ];
+    let contract = if let Some(declaration) = raw.get("contract") {
+        fields.push("contract");
+        if declaration.as_str() != Some("replacement-without-borrowed-memory/1") {
+            return Err("Config.contract is not a supported protocol declaration".into());
+        }
+        Some(Contract::Replacement)
+    } else {
+        // This exact historical vocabulary declares the bounded no-recovery
+        // contract. Neither world schema nor missing Saves selects its rules.
+        None
+    };
+    let raw = object(raw, &fields, "Config")?;
     let acceptors = role_set(&raw["acceptors"], "Config.acceptors")?;
     let learners = role_set(&raw["learners"], "Config.learners")?;
     let proposers = role_set(&raw["proposers"], "Config.proposers")?;
@@ -170,6 +189,7 @@ pub(super) fn config(node: NodeId, raw: &Value) -> Result<Config, String> {
         ));
     }
     Ok(Config {
+        contract,
         acceptors,
         learners,
         proposers,
@@ -286,6 +306,12 @@ pub(super) fn peer(raw: &Value) -> Result<Message, String> {
 
 pub(super) fn record(raw: &Value) -> Result<Record, String> {
     match tag(raw, "record", "durable record")? {
+        "campaign_reserved" => {
+            let raw = object(raw, &["record", "ballot"], "CampaignReserved record")?;
+            Ok(Record::CampaignReserved {
+                ballot: ballot(&raw["ballot"])?,
+            })
+        }
         "promised" => {
             let raw = object(raw, &["record", "from_slot", "ballot"], "Promised record")?;
             Ok(Record::Promised {

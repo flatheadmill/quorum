@@ -14,13 +14,11 @@ use std::{
 type ReceiveAction = dyn FnMut(&mut Context, &Input);
 
 struct Script {
-    crashed: bool,
     action: Box<ReceiveAction>,
 }
 impl Script {
     fn new(f: impl FnMut(&mut Context, &Input) + 'static) -> Self {
         Self {
-            crashed: false,
             action: Box::new(f),
         }
     }
@@ -31,12 +29,6 @@ impl Script {
 impl Node for Script {
     fn receive(&mut self, ctx: &mut Context, input: &Input) {
         (self.action)(ctx, input)
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, value: bool) {
-        self.crashed = value;
     }
 }
 fn header(nodes: i32, tick_interval: u64) -> Header {
@@ -59,8 +51,20 @@ fn header(nodes: i32, tick_interval: u64) -> Header {
         vec![],
     )
 }
+fn world_with(
+    header: Header,
+    mut factory: impl FnMut(NodeId) -> Box<dyn Node> + 'static,
+) -> Simulator {
+    Simulator::new(header, Box::new(io::sink()), move |spec, records| {
+        if !records.is_empty() {
+            return Err("legacy script has no nonempty durable reconstruction contract".into());
+        }
+        Ok(factory(spec.node))
+    })
+    .unwrap()
+}
 fn world(header: Header) -> Simulator {
-    Simulator::new(header, Box::new(io::sink())).unwrap()
+    world_with(header, |_| Box::new(Script::silent()))
 }
 fn parsed(sim: &Simulator) -> Tape {
     Tape::read(&tape::encode(sim.rows())).unwrap()
@@ -114,10 +118,8 @@ fn existing_scenarios_are_green_deterministic_and_replayable() {
 
 #[test]
 fn refusal_preserves_the_fourth_desire_and_every_prefix() {
-    let mut sim = world(header(1, 0));
-    let mut calls = 0;
-    sim.spawn(
-        NodeId(0),
+    let mut sim = world_with(header(1, 0), |_| {
+        let mut calls = 0;
         Box::new(Script::new(move |ctx, _| {
             calls += 1;
             if calls == 1 {
@@ -128,9 +130,9 @@ fn refusal_preserves_the_fourth_desire_and_every_prefix() {
                 ctx.commit(Slot(7), json!("beta"));
                 ctx.send(NodeId(9), json!({"type":"D"}));
             }
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.client_message(NodeId(0), json!(null)).unwrap();
     assert!(
         sim.client_message(NodeId(0), json!(null))
@@ -180,17 +182,22 @@ fn refusal_preserves_the_fourth_desire_and_every_prefix() {
 fn dispatch_is_on_disk_before_receive_and_private_desires_do_not_escape_a_panic() {
     let path = tmp_file("panic.jsonl");
     let check_path = path.clone();
-    let mut sim = Simulator::new(header(1, 0), Box::new(fs::File::create(&path).unwrap())).unwrap();
-    sim.spawn(
-        NodeId(0),
-        Box::new(Script::new(move |ctx, _| {
-            let tape = Tape::read(&fs::read(&check_path).unwrap()).unwrap();
-            assert_eq!(tape.projection.tail(), "open_invocation");
-            ctx.save(json!({"private":"never returned"}));
-            panic!("inhabitant stopped");
-        })),
+    let mut sim = Simulator::new(
+        header(1, 0),
+        Box::new(fs::File::create(&path).unwrap()),
+        move |_, records| {
+            assert!(records.is_empty());
+            let check_path = check_path.clone();
+            Ok(Box::new(Script::new(move |ctx, _| {
+                let tape = Tape::read(&fs::read(&check_path).unwrap()).unwrap();
+                assert_eq!(tape.projection.tail(), "open_invocation");
+                ctx.save(json!({"private":"never returned"}));
+                panic!("inhabitant stopped");
+            })))
+        },
     )
     .unwrap();
+    sim.spawn(NodeId(0)).unwrap();
     assert!(
         catch_unwind(AssertUnwindSafe(
             || sim.client_message(NodeId(0), json!(null))
@@ -217,9 +224,9 @@ fn raw_values_and_colliding_names_survive_every_boundary() {
     let saved = records.clone();
     let message = json!({"type":"custom","message_type":"original","seq":99,"message_id":91,"parent_desire_id":42,"from":67,"to":68,"when":90,"what":"inhabitant","record":{"slot":2}});
     let sent = message.clone();
-    let mut sim = world(header(1, 0));
-    sim.spawn(
-        NodeId(0),
+    let mut sim = world_with(header(1, 0), move |_| {
+        let saved = saved.clone();
+        let sent = sent.clone();
         Box::new(Script::new(move |ctx, input| {
             if matches!(input, Input::Client { .. }) {
                 for r in &saved {
@@ -228,9 +235,9 @@ fn raw_values_and_colliding_names_survive_every_boundary() {
                 ctx.send(NodeId(0), &sent);
                 ctx.commit(Slot(9), json!(["entry", null]));
             }
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.client_message(NodeId(0), json!({"what":"client","value":null}))
         .unwrap();
     sim.run(1).unwrap();
@@ -263,7 +270,7 @@ fn raw_values_and_colliding_names_survive_every_boundary() {
 #[test]
 fn empty_answers_close_and_intermediate_run_returns_do_not_finalize() {
     let mut sim = world(header(1, 1));
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
+    sim.spawn(NodeId(0)).unwrap();
     sim.run(2).unwrap();
     assert!(sim.rows().iter().all(|r| r.what != "finalize"));
     sim.run(4).unwrap();
@@ -284,18 +291,19 @@ fn empty_answers_close_and_intermediate_run_returns_do_not_finalize() {
 
 #[test]
 fn missing_and_crashed_recipients_and_blocked_messages_are_witnessed() {
-    let mut sim = world(header(2, 0));
-    sim.spawn(
-        NodeId(0),
-        Box::new(Script::new(|ctx, input| {
-            if matches!(input, Input::Client { .. }) {
-                ctx.send(NodeId(1), json!({"type":"one"}));
-                ctx.send(NodeId(9), json!({"type":"missing"}));
-            }
-        })),
-    )
-    .unwrap();
-    sim.spawn(NodeId(1), Box::new(Script::silent())).unwrap();
+    let mut sim = world_with(header(2, 0), |node| {
+        if node == NodeId(0) {
+            Box::new(Script::new(|ctx, input| {
+                if matches!(input, Input::Client { .. }) {
+                    ctx.send(NodeId(1), json!({"type":"one"}));
+                    ctx.send(NodeId(9), json!({"type":"missing"}));
+                }
+            }))
+        } else {
+            Box::new(Script::silent())
+        }
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(0), json!(null)).unwrap();
     sim.crash(NodeId(1)).unwrap();
     sim.partition(NodeId(0), NodeId(1), 3).unwrap();
@@ -317,7 +325,7 @@ fn missing_and_crashed_recipients_and_blocked_messages_are_witnessed() {
 #[test]
 fn logical_partitions_expire_without_traffic_and_self_partitions_are_refused() {
     let mut sim = world(header(1, 0));
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
+    sim.spawn(NodeId(0)).unwrap();
     assert!(
         sim.partition(NodeId(0), NodeId(0), 2)
             .unwrap_err()
@@ -333,12 +341,10 @@ fn logical_partitions_expire_without_traffic_and_self_partitions_are_refused() {
 
 #[test]
 fn schema_errors_are_not_incomplete_outcomes() {
-    let mut sim = world(header(1, 0));
-    sim.spawn(
-        NodeId(0),
-        Box::new(Script::new(|ctx, _| ctx.save(Value::Null))),
-    )
-    .unwrap();
+    let mut sim = world_with(header(1, 0), |_| {
+        Box::new(Script::new(|ctx, _| ctx.save(Value::Null)))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.finalize("horizon").unwrap();
     let good = sim.rows().to_vec();
@@ -430,19 +436,17 @@ fn replay_uses_inputs_and_choices_not_a_seeded_rerun_and_gates_identity() {
 
 #[test]
 fn replay_detects_a_changed_third_desire_before_any_effect_in_that_answer() {
-    let mut sim = world(header(1, 0));
-    sim.spawn(
-        NodeId(0),
+    let mut sim = world_with(header(1, 0), |_| {
         Box::new(Script::new(|ctx, _| {
             ctx.save(json!(1));
             ctx.save(json!(2));
             ctx.save(json!(3));
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.finalize("horizon").unwrap();
-    let error = replay::replay(&parsed(&sim), Mode::Strict, |_| {
+    let error = replay::replay(&parsed(&sim), Mode::Strict, |_, _| {
         Ok(Box::new(Script::new(|ctx, _| {
             ctx.save(json!(1));
             ctx.save(json!(2));
@@ -480,14 +484,10 @@ fn slice_one_agreement_policy_and_distinct_slot_progress_remain() {
     );
     let mut h = header(2, 0);
     h.world.deadlock_threshold = 2;
-    let mut sim = world(h);
-    for id in 0..2 {
-        sim.spawn(
-            NodeId(id),
-            Box::new(Script::new(|ctx, _| ctx.commit(Slot(7), json!("alpha")))),
-        )
-        .unwrap();
-    }
+    let mut sim = world_with(h, |_| {
+        Box::new(Script::new(|ctx, _| ctx.commit(Slot(7), json!("alpha"))))
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     assert!(sim.run(1).unwrap());
     sim.client_message(NodeId(1), Value::Null).unwrap();
@@ -505,13 +505,18 @@ fn vote_fixture(kind: &str, twice: bool) -> Tape {
         n.algorithm = "raft".into();
         n.config = json!({"count":2,"election_timeout":1000});
     }
-    let mut sim = world(h);
     let candidate = if kind == "identity" { 1 } else { 0 };
-    sim.spawn(NodeId(0),Box::new(Script::new(move|ctx,input|if matches!(input,Input::Client{..}){ctx.send(NodeId(1),json!({"type":"request_vote","term":1,"candidate_id":candidate,"last_log_index":-1,"last_log_term":null}));}))).unwrap();
     let kind = kind.to_string();
-    let mut first = true;
-    sim.spawn(
-        NodeId(1),
+    let mut sim = world_with(h, move |node| {
+        if node == NodeId(0) {
+            return Box::new(Script::new(move |ctx, input| {
+                if matches!(input, Input::Client { .. }) {
+                    ctx.send(NodeId(1), json!({"type":"request_vote","term":1,"candidate_id":candidate,"last_log_index":-1,"last_log_term":null}));
+                }
+            }));
+        }
+        let kind = kind.clone();
+        let mut first = true;
         Box::new(Script::new(move |ctx, input| {
             if let Input::Message { envelope, .. } = input {
                 if kind == "send_first" {
@@ -548,9 +553,9 @@ fn vote_fixture(kind: &str, twice: bool) -> Tape {
                     );
                 }
             }
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(0), json!({"type":"propose","value":null}))
         .unwrap();
     sim.run(1).unwrap();
@@ -646,7 +651,7 @@ fn failed_client_serialization_does_not_consume_an_input_identity() {
         }
     }
     let mut sim = world(header(1, 0));
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
+    sim.spawn(NodeId(0)).unwrap();
     assert!(sim.client_message(NodeId(0), CannotSerialize).is_err());
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.finalize("horizon").unwrap();
@@ -661,10 +666,10 @@ fn grant_with_client_ancestry_is_not_silently_skipped() {
         node.algorithm = "raft".into();
         node.config = json!({"count":2,"election_timeout":1000});
     }
-    let mut sim = world(h);
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
-    sim.spawn(
-        NodeId(1),
+    let mut sim = world_with(h, |node| {
+        if node == NodeId(0) {
+            return Box::new(Script::silent());
+        }
         Box::new(Script::new(|ctx, _| {
             ctx.save(json!({"record":"current_term","term":1}));
             ctx.save(json!({"record":"voted_for","term":1,"voted_for":0}));
@@ -672,9 +677,9 @@ fn grant_with_client_ancestry_is_not_silently_skipped() {
                 NodeId(0),
                 json!({"type":"request_vote_response","term":1,"vote_granted":true}),
             );
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(1), json!({"type":"propose","value":null}))
         .unwrap();
     sim.finalize("horizon").unwrap();
@@ -739,17 +744,15 @@ fn omitted_deliverable_message_is_not_honest_pending_work() {
 
 #[test]
 fn network_order_immediate_dispatch_and_tick_obligations_are_checked() {
-    let mut sim = world(header(1, 0));
-    sim.spawn(
-        NodeId(0),
+    let mut sim = world_with(header(1, 0), |_| {
         Box::new(Script::new(|ctx, input| {
             if matches!(input, Input::Client { .. }) {
                 ctx.send(NodeId(0), json!("first"));
                 ctx.send(NodeId(0), json!("second"));
             }
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.run(1).unwrap();
     sim.finalize("horizon").unwrap();
@@ -779,7 +782,7 @@ fn network_order_immediate_dispatch_and_tick_obligations_are_checked() {
     );
     let mut sim = world(header(2, 1));
     for id in 0..2 {
-        sim.spawn(NodeId(id), Box::new(Script::silent())).unwrap();
+        sim.spawn(NodeId(id)).unwrap();
     }
     sim.run(1).unwrap();
     sim.finalize("horizon").unwrap();
@@ -798,31 +801,30 @@ fn network_order_immediate_dispatch_and_tick_obligations_are_checked() {
 fn zero_latency_and_between_step_partition_changes_keep_frozen_readiness() {
     let mut h = header(1, 1);
     h.world.base_latency = 0;
-    let mut sent = false;
-    let mut sim = world(h);
-    sim.spawn(
-        NodeId(0),
+    let mut sim = world_with(h, |_| {
+        let mut sent = false;
         Box::new(Script::new(move |ctx, input| {
             if matches!(input, Input::Tick { .. }) && !sent {
                 sent = true;
                 ctx.send(NodeId(0), Value::Null);
             }
-        })),
-    )
-    .unwrap();
+        }))
+    });
+    sim.spawn(NodeId(0)).unwrap();
     sim.run(1).unwrap();
     assert_eq!(sim.pending().len(), 1);
     sim.check_projection().unwrap();
     sim.run(2).unwrap();
     assert!(sim.pending().is_empty());
     sim.finalize("horizon").unwrap();
-    let mut sim = world(header(2, 0));
-    sim.spawn(
-        NodeId(0),
-        Box::new(Script::new(|ctx, _| ctx.send(NodeId(1), Value::Null))),
-    )
-    .unwrap();
-    sim.spawn(NodeId(1), Box::new(Script::silent())).unwrap();
+    let mut sim = world_with(header(2, 0), |node| {
+        if node == NodeId(0) {
+            Box::new(Script::new(|ctx, _| ctx.send(NodeId(1), Value::Null)))
+        } else {
+            Box::new(Script::silent())
+        }
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.partition(NodeId(0), NodeId(1), 10).unwrap();
     sim.run(2).unwrap();
@@ -861,7 +863,7 @@ fn no_progress_is_recomputed_and_its_observation_cannot_be_omitted() {
     let mut h = header(1, 1);
     h.world.deadlock_threshold = 0;
     let mut sim = world(h);
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
+    sim.spawn(NodeId(0)).unwrap();
     assert!(!sim.run(1).unwrap());
     sim.finalize("no_progress").unwrap();
     let good = sim.rows().to_vec();
@@ -886,8 +888,10 @@ fn no_progress_is_recomputed_and_its_observation_cannot_be_omitted() {
 
 #[test]
 fn lifecycle_records_must_change_state_in_world_and_reader() {
-    let mut sim = world(header(1, 0));
-    sim.spawn(NodeId(0), Box::new(Script::silent())).unwrap();
+    let mut h = header(1, 0);
+    h.schema = 2;
+    let mut sim = world(h);
+    sim.spawn(NodeId(0)).unwrap();
     assert!(sim.recover(NodeId(0)).is_err());
     sim.crash(NodeId(0)).unwrap();
     assert!(sim.crash(NodeId(0)).is_err());
@@ -896,20 +900,16 @@ fn lifecycle_records_must_change_state_in_world_and_reader() {
     let good = sim.rows().to_vec();
     let mut bad = good.clone();
     let end = bad.len() - 1;
-    bad.insert(
-        end,
-        tape::Event::new(
-            0,
-            "bench".into(),
-            "recover",
-            "node",
-            json!({"node":0,"model":"retained_state"}),
-        ),
-    );
+    let recovered = bad
+        .iter()
+        .find(|row| row.what == "recover")
+        .unwrap()
+        .clone();
+    bad.insert(end, recovered);
     renumber(&mut bad);
     let bytes = tape::encode(&bad);
     let error = Tape::read(&bytes).unwrap_err_string();
-    assert!(error.contains("does not change state"));
+    assert!(error.contains("recovery requires"));
     evidence("forged-recover.jsonl", &bytes);
     evidence("forged-recover.error.txt", error.as_bytes());
     let mut bad = good;
@@ -919,7 +919,7 @@ fn lifecycle_records_must_change_state_in_world_and_reader() {
     assert!(
         Tape::read(&tape::encode(&bad))
             .unwrap_err_string()
-            .contains("does not change state")
+            .contains("dispatch or arrival to unavailable node")
     );
 }
 
@@ -956,17 +956,16 @@ fn real_raft_receiver_grants_initial_term_zero_with_a_saved_vote() {
     h.nodes[1].algorithm = "raft".into();
     h.nodes[1].config = json!({"count":2,"election_timeout":100});
     h.acceptors = vec![NodeId(0), NodeId(1)];
-    let mut sim = world(h);
-    sim.spawn(NodeId(0),Box::new(Script::new(|ctx,_|ctx.send(NodeId(1),json!({"type":"request_vote","term":0,"candidate_id":0,"last_log_index":-1,"last_log_term":null}))))).unwrap();
-    sim.spawn(
-        NodeId(1),
-        Box::new(quorum::raft::RaftNode::with_election_timeout(
-            NodeId(1),
-            2,
-            100,
-        )),
-    )
-    .unwrap();
+    let mut sim = world_with(h, |node| {
+        if node == NodeId(0) {
+            Box::new(Script::new(|ctx, _| {
+                ctx.send(NodeId(1), json!({"type":"request_vote","term":0,"candidate_id":0,"last_log_index":-1,"last_log_term":null}));
+            }))
+        } else {
+            Box::new(quorum::raft::RaftNode::with_election_timeout(node, 2, 100))
+        }
+    });
+    sim.spawn_all().unwrap();
     sim.client_message(NodeId(0), Value::Null).unwrap();
     sim.run(1).unwrap();
     sim.finalize("horizon").unwrap();

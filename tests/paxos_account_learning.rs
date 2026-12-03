@@ -17,6 +17,7 @@ fn spec(
         node: NodeId(node),
         algorithm: "multi-paxos".into(),
         config: json!({
+            "contract": "replacement-without-borrowed-memory/1",
             "acceptors": acceptors, "learners": learners, "proposers": proposers,
             "active_proposer": active, "from_slot": 0, "initial_round": round,
             "initial_state": "empty",
@@ -24,23 +25,26 @@ fn spec(
     }
 }
 
-fn simulator(name: &str, nodes: Vec<NodeSpec>, acceptors: &[i32]) -> Simulator {
-    Simulator::new(
-        Header::new(
-            name,
-            42,
-            WorldConfig {
-                base_latency: 1,
-                jitter: 0,
-                tick_interval: 1,
-                deadlock_threshold: 200,
-            },
-            nodes,
-            acceptors.iter().copied().map(NodeId).collect(),
-        ),
-        Box::new(io::sink()),
-    )
-    .unwrap()
+fn simulator(
+    name: &str,
+    nodes: Vec<NodeSpec>,
+    acceptors: &[i32],
+    factory: impl FnMut(&NodeSpec, &[Value]) -> quorum::Result<Box<dyn Node>> + 'static,
+) -> Simulator {
+    let mut header = Header::new(
+        name,
+        42,
+        WorldConfig {
+            base_latency: 1,
+            jitter: 0,
+            tick_interval: 1,
+            deadlock_threshold: 200,
+        },
+        nodes,
+        acceptors.iter().copied().map(NodeId).collect(),
+    );
+    header.schema = 2;
+    Simulator::new(header, Box::new(io::sink()), factory).unwrap()
 }
 
 fn capture(name: &str, rows: &[Event]) -> Value {
@@ -138,15 +142,14 @@ fn learning_before_own_quorum_commits_once_and_announces_each_proposal() {
         "learning-learned-before-own-quorum",
         nodes.clone(),
         &acceptors,
+        scenarios::factory,
     );
     for node in &nodes[..3] {
-        sim.spawn(node.node, scenarios::factory(node).unwrap())
-            .unwrap();
+        sim.spawn(node.node).unwrap();
     }
     sim.client_message(NodeId(0), propose(json!("x"))).unwrap();
     sim.run(5).unwrap();
-    sim.spawn(nodes[3].node, scenarios::factory(&nodes[3]).unwrap())
-        .unwrap();
+    sim.spawn(nodes[3].node).unwrap();
     sim.client_message(NodeId(3), propose(json!("y"))).unwrap();
     sim.run(16).unwrap();
     sim.finalize("horizon").unwrap();
@@ -288,7 +291,6 @@ fn learning_before_own_quorum_commits_once_and_announces_each_proposal() {
 // durable/transitive evidence unavailable from these undeclared acceptors.
 struct Peer {
     batches: VecDeque<Vec<Value>>,
-    crashed: bool,
 }
 
 impl Node for Peer {
@@ -299,14 +301,19 @@ impl Node for Peer {
             }
         }
     }
+}
 
-    fn crashed(&self) -> bool {
-        self.crashed
+fn peer_factory(spec: &NodeSpec, saves: &[Value]) -> quorum::Result<Box<dyn Node>> {
+    if spec.algorithm != "receiver-script" {
+        return scenarios::factory(spec, saves);
     }
-
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
+    if !saves.is_empty() {
+        return Err("learning peers cannot restore durable records".into());
     }
+    Ok(Box::new(Peer {
+        batches: serde_json::from_value(spec.config["batches"].clone())
+            .map_err(|error| error.to_string())?,
+    }))
 }
 
 #[test]
@@ -341,18 +348,11 @@ fn duplicate_accepted_replies_neither_supply_quorum_nor_repeat_announcements() {
         "learning-duplicate-accepted-announcement",
         nodes.clone(),
         &[1, 2, 3],
+        peer_factory,
     );
-    sim.spawn(NodeId(0), scenarios::factory(&nodes[0]).unwrap())
-        .unwrap();
-    for (index, batches) in programs.into_iter().enumerate() {
-        sim.spawn(
-            NodeId(index as i32 + 1),
-            Box::new(Peer {
-                batches: batches.into(),
-                crashed: false,
-            }),
-        )
-        .unwrap();
+    sim.spawn(NodeId(0)).unwrap();
+    for index in 0..programs.len() {
+        sim.spawn(NodeId(index as i32 + 1)).unwrap();
     }
     sim.client_message(NodeId(0), propose(json!("x"))).unwrap();
     sim.run(1).unwrap();
@@ -474,26 +474,18 @@ fn accepted_replies_count_only_after_the_exact_proposal_is_issued() {
                     config: json!({"batches":batches}),
                 }),
         );
-        let mut sim = simulator(name, nodes.clone(), &[1, 2, 3]);
-        let proposer = scenarios::factory(&nodes[0]).unwrap();
-        sim.spawn(
-            NodeId(0),
-            if name == "learning-unreadable-client-after-issue" {
-                Box::new(IgnoreMalformedClient(proposer))
+        let ignore_malformed_client = name == "learning-unreadable-client-after-issue";
+        let mut sim = simulator(name, nodes.clone(), &[1, 2, 3], move |spec, saves| {
+            let node = peer_factory(spec, saves)?;
+            if spec.node == NodeId(0) && ignore_malformed_client {
+                Ok(Box::new(IgnoreMalformedClient(node)))
             } else {
-                proposer
-            },
-        )
-        .unwrap();
-        for (index, batches) in programs.into_iter().enumerate() {
-            sim.spawn(
-                NodeId(index as i32 + 1),
-                Box::new(Peer {
-                    batches: batches.into(),
-                    crashed: false,
-                }),
-            )
-            .unwrap();
+                Ok(node)
+            }
+        });
+        sim.spawn(NodeId(0)).unwrap();
+        for index in 0..programs.len() {
+            sim.spawn(NodeId(index as i32 + 1)).unwrap();
         }
         sim.client_message(NodeId(0), propose(json!("x"))).unwrap();
         sim.run(1).unwrap();
@@ -713,13 +705,5 @@ impl Node for IgnoreMalformedClient {
             return;
         }
         self.0.receive(ctx, input);
-    }
-
-    fn crashed(&self) -> bool {
-        self.0.crashed()
-    }
-
-    fn set_crashed(&mut self, crashed: bool) {
-        self.0.set_crashed(crashed);
     }
 }

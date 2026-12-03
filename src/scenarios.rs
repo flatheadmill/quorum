@@ -7,7 +7,7 @@ use crate::{
     raft::{RaftNode, propose},
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::Write;
 
 #[derive(Deserialize)]
@@ -21,22 +21,34 @@ struct RaftConfig {
 struct PingConfig {
     count: i32,
 }
-pub fn factory(spec: &NodeSpec) -> Result<Box<dyn Node>> {
+pub fn names() -> impl Iterator<Item = &'static str> {
+    [
+        "raft",
+        "ping-pong",
+        "calm",
+        "duel-inclusion",
+        "duel-exclusion",
+    ]
+    .into_iter()
+    .chain(crate::replacement_raft::SCENARIOS.iter().copied())
+    .chain(crate::replacement_paxos::SCENARIOS.iter().copied())
+}
+pub fn factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn Node>> {
     match spec.algorithm.as_str() {
         "raft" => {
             let c: RaftConfig =
                 serde_json::from_value(spec.config.clone()).map_err(|e| e.to_string())?;
-            if c.count <= 0 || spec.node.0 < 0 || spec.node.0 >= c.count || c.election_timeout == 0
-            {
-                return Err("invalid Raft node configuration".into());
-            }
-            Ok(Box::new(RaftNode::with_election_timeout(
+            Ok(Box::new(RaftNode::restore(
                 spec.node,
                 c.count,
                 c.election_timeout,
-            )))
+                records,
+            )?))
         }
         "ping-pong" => {
+            if !records.is_empty() {
+                return Err("Ping/Pong has no durable record vocabulary".into());
+            }
             let c: PingConfig =
                 serde_json::from_value(spec.config.clone()).map_err(|e| e.to_string())?;
             if c.count <= 0 || spec.node.0 < 0 || spec.node.0 >= c.count {
@@ -47,12 +59,20 @@ pub fn factory(spec: &NodeSpec) -> Result<Box<dyn Node>> {
         "multi-paxos" => {
             let config: multi_paxos::Config =
                 serde_json::from_value(spec.config.clone()).map_err(|e| e.to_string())?;
-            Ok(Box::new(MultiPaxosNode::new(spec.node, config)?))
+            Ok(Box::new(MultiPaxosNode::restore(
+                spec.node, config, records,
+            )?))
         }
         other => Err(format!("no factory for algorithm {other}")),
     }
 }
 pub fn header(scenario: &str) -> Result<Header> {
+    if crate::replacement_raft::SCENARIOS.contains(&scenario) {
+        return crate::replacement_raft::header(scenario);
+    }
+    if crate::replacement_paxos::SCENARIOS.contains(&scenario) {
+        return crate::replacement_paxos::header(scenario);
+    }
     let (world, nodes, acceptors) = match scenario {
         "raft" => (
             WorldConfig {
@@ -89,6 +109,7 @@ pub fn header(scenario: &str) -> Result<Header> {
         "calm" => {
             let membership = vec![NodeId(0), NodeId(1), NodeId(2)];
             let config = json!({
+                "contract": "replacement-without-borrowed-memory/1",
                 "acceptors": membership,
                 "learners": membership,
                 "proposers": membership,
@@ -124,6 +145,7 @@ pub fn header(scenario: &str) -> Result<Header> {
                     node,
                     algorithm: "multi-paxos".into(),
                     config: json!({
+                        "contract": "replacement-without-borrowed-memory/1",
                         "acceptors": membership,
                         "learners": membership,
                         "proposers": [0, 1],
@@ -147,7 +169,7 @@ pub fn header(scenario: &str) -> Result<Header> {
         }
         _ => {
             return Err(format!(
-                "unknown scenario {scenario:?}; expected raft, ping-pong, calm, duel-inclusion or duel-exclusion"
+                "unknown scenario {scenario:?}; run quorum scenarios for names"
             ));
         }
     };
@@ -156,15 +178,20 @@ pub fn header(scenario: &str) -> Result<Header> {
         "duel-exclusion" => 1271,
         _ => 42,
     };
-    Ok(Header::new(scenario, seed, world, nodes, acceptors))
+    let mut header = Header::new(scenario, seed, world, nodes, acceptors);
+    header.schema = 2;
+    Ok(header)
 }
 pub fn capture(scenario: &str, output: Box<dyn Write>) -> Result<Simulator> {
-    let header = header(scenario)?;
-    let specs = header.nodes.clone();
-    let mut sim = Simulator::new(header, output)?;
-    for spec in &specs {
-        sim.spawn(spec.node, factory(spec)?)?;
+    if crate::replacement_raft::SCENARIOS.contains(&scenario) {
+        return crate::replacement_raft::capture(scenario, output);
     }
+    if crate::replacement_paxos::SCENARIOS.contains(&scenario) {
+        return crate::replacement_paxos::capture(scenario, output);
+    }
+    let header = header(scenario)?;
+    let mut sim = Simulator::new(header, output, factory)?;
+    sim.spawn_all()?;
     if scenario == "calm" {
         for value in ["alpha", "beta", "gamma"] {
             sim.client_message(NodeId(0), multi_paxos::propose(json!(value)))?;

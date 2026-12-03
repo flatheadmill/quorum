@@ -8,11 +8,13 @@ use std::{
 };
 
 // Recorded answers are owned by each test, not by the Multi-Paxos inhabitant.
+#[derive(Clone)]
 enum Trigger {
     Client,
     Tick,
     Message(i32, &'static str),
 }
+#[derive(Clone)]
 struct Step {
     trigger: Trigger,
     answer: Vec<Desire>,
@@ -37,7 +39,6 @@ fn message(from: i32, kind: &'static str, answer: Vec<Desire>) -> Step {
 }
 struct Script {
     steps: VecDeque<Step>,
-    crashed: bool,
 }
 impl Node for Script {
     fn receive(&mut self, ctx: &mut Context, input: &Input) {
@@ -60,12 +61,6 @@ impl Node for Script {
                 }
             }
         }
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }
 struct Plan {
@@ -125,16 +120,18 @@ fn fixture(members: &[i32], active: Option<i32>, plans: Vec<Plan>) -> Simulator 
         specs,
         members.iter().map(|node| NodeId(*node)).collect(),
     );
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
-    for (node, p) in all {
-        sim.spawn(
-            NodeId(node),
-            Box::new(Script {
-                steps: p.steps.into(),
-                crashed: false,
-            }),
-        )
-        .unwrap();
+    let nodes: Vec<_> = all.keys().copied().collect();
+    let mut sim = Simulator::new(header, Box::new(io::sink()), move |spec, saves| {
+        if !saves.is_empty() {
+            return Err("campaign scripts cannot restore durable records".into());
+        }
+        Ok(Box::new(Script {
+            steps: all[&spec.node.0].steps.clone().into(),
+        }))
+    })
+    .unwrap();
+    for node in nodes {
+        sim.spawn(NodeId(node)).unwrap();
     }
     sim
 }

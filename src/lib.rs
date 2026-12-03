@@ -5,6 +5,8 @@ pub mod paxos_account;
 pub mod ping_pong;
 pub mod projection;
 pub mod raft;
+pub mod replacement_paxos;
+pub mod replacement_raft;
 pub mod replay;
 pub mod scenarios;
 pub mod tape;
@@ -29,6 +31,10 @@ pub struct NodeId(pub i32);
 impl NodeId {
     pub const CLIENT: NodeId = NodeId(-1);
 }
+
+/// A world-owned process lifetime. This never crosses the inhabitant input boundary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct Incarnation(pub u64);
 
 /// A position whose chosen value the world can check for agreement.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
@@ -112,8 +118,18 @@ pub struct Envelope {
 
 pub trait Node {
     fn receive(&mut self, ctx: &mut Context, input: &Input);
-    fn crashed(&self) -> bool;
-    fn set_crashed(&mut self, crashed: bool);
+}
+
+/// Effect-free construction from fixed configuration and fulfilled local records.
+pub type NodeFactory = dyn FnMut(&tape::NodeSpec, &[Value]) -> Result<Box<dyn Node>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrashArm {
+    pub node: NodeId,
+    pub incarnation: Incarnation,
+    pub input_id: InputId,
+    pub completed_results: usize,
 }
 
 // ---------------------------------------------------------------------------

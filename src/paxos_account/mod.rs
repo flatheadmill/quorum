@@ -12,6 +12,7 @@ mod origin;
 mod presentation;
 mod proposer;
 mod protocol;
+mod replacement;
 mod self_check;
 
 use evidence::Evidence;
@@ -36,7 +37,10 @@ pub fn examine(bytes: &[u8]) -> Value {
     let (receivers, receiver_observations) = learning::evaluate(&e);
     obligations.extend(receivers);
     observations.extend(receiver_observations);
-    let (claims, knowledge_observations) = knowledge::evaluate(&e, &choices);
+    let (reconstruction, reconstruction_observations) = replacement::evaluate(&e);
+    obligations.extend(reconstruction);
+    observations.extend(reconstruction_observations);
+    let (mut claims, knowledge_observations) = knowledge::evaluate(&e, &choices);
     observations.extend(knowledge_observations);
     let (attempts, attempt_observations) = attempts::finish(&e, &indexed_attempts, &choices);
     observations.extend(attempt_observations);
@@ -44,6 +48,35 @@ pub fn examine(bytes: &[u8]) -> Value {
         self_check::evaluate(&e, &choices, &obligations, &observations);
     obligations.extend(checks);
     observations.extend(check_observations);
+    if e.replacement_report() {
+        for obligation in &mut obligations {
+            if let Some(node) = obligation["subject"]["node"].as_i64() {
+                let boundary = obligation["boundary_line"].as_u64().unwrap() as usize;
+                obligation["subject"]["incarnation"] =
+                    json!(e.incarnation_at(crate::NodeId(node as i32), boundary));
+            }
+        }
+        for claim in &mut claims {
+            let input: crate::InputId =
+                serde_json::from_value(claim["assertion"]["input_id"].clone()).unwrap();
+            claim["incarnation"] = json!(e.input_incarnation(input));
+            for key in ["local_basis", "transitive_support"] {
+                if claim[key].is_object() {
+                    claim[key]["subject"]["incarnation"] = json!(e.input_incarnation(input));
+                }
+            }
+        }
+        for observation in &mut observations {
+            if let Some(node) = observation["node"].as_i64()
+                && let Some(boundary) = observation["boundary_line"]
+                    .as_u64()
+                    .or_else(|| observation["line"].as_u64())
+            {
+                observation["incarnation"] =
+                    json!(e.incarnation_at(crate::NodeId(node as i32), boundary as usize));
+            }
+        }
+    }
     obligations.sort_by(|a, b| {
         a["boundary_line"]
             .as_u64()
@@ -64,7 +97,7 @@ pub fn examine(bytes: &[u8]) -> Value {
         "header_acceptor":e.header_acceptors.contains(&spec.node),
         "limits":if e.config(spec.node).is_some() {"Covered obligations are judged against this declaration, even if a test mutant does not implement it."} else {"Visible records and received evidence remain observable; absence-based protocol conclusions require a declared initial state and contract."}
     })).collect::<Vec<_>>()).unwrap_or_default();
-    json!({
+    let mut report = json!({
         "schema_version":1,"account_version":"multi-paxos-account/1",
         "interpretation":"quorum/003_multi_paxos.md@sha256:d8886526fbaa53326c66a9b282a78f7b71de63d4f877bea3de65ebefaf0866d3",
         "source_sha256":e.source_sha256,
@@ -76,5 +109,27 @@ pub fn examine(bytes: &[u8]) -> Value {
         "interpretation_findings":e.findings,
         "choices":choices,"obligations":obligations,"claims":claims,"attempts":attempts,"observations":observations,
         "interpretation_gap_dependencies":evidence::gap_dependencies()
-    })
+    });
+    if e.replacement_report() {
+        report["account_version"] = json!("multi-paxos-account/2");
+        report["protocol_contract"] = json!("replacement-without-borrowed-memory/1");
+        report["interpretation"] = json!("replacement-without-borrowed-memory/1");
+        report["coverage"]["incarnations"] = json!(replacement::coverage(&e));
+        report["coverage"]["obligation_families"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("replacement"));
+        report["coverage"]["replacement_premise"] = json!(
+            "Each supported incarnation starts with empty volatile campaigns, reports, proposal replies, client allowances, FIFO and learner guards, plus the complete projected fulfilled local Save prefix. Historical certificates and sending-incarnation testimony are retained."
+        );
+        for dependency in report["interpretation_gap_dependencies"]
+            .as_array_mut()
+            .unwrap()
+        {
+            dependency["restoration"] = json!(
+                "Reconstruction does not repair an unavailable fixed configuration or an unreadable fulfilled durable record. A fulfilled recovery begins a fresh volatile scope; predecessor client, peer and output gaps remain historical and do not taint the successor."
+            );
+        }
+    }
+    report
 }

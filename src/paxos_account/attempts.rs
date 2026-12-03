@@ -1,13 +1,14 @@
 //! Proposal identity, reply ancestry and genuinely open world work.
 use super::evidence::Evidence;
 use super::protocol::{Ballot, Message};
-use crate::{Desire, DesireId, Input, InputId, MessageId, NodeId, Slot};
+use crate::{Desire, DesireId, Incarnation, Input, InputId, MessageId, NodeId, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) struct Attempt {
     pub id: String,
     pub node: NodeId,
+    pub incarnation: Incarnation,
     pub ballot: Ballot,
     pub slot: Slot,
     pub value: Value,
@@ -48,7 +49,14 @@ pub(super) fn index(e: &Evidence) -> Vec<Attempt> {
         } else {
             continue;
         };
-        let key = (output.node.0, slot.0, ballot.0, ballot.1.0, value);
+        let key = (
+            output.node.0,
+            output.incarnation.0,
+            slot.0,
+            ballot.0,
+            ballot.1.0,
+            value,
+        );
         if let Some(index) = identities.get(&key).copied() {
             let attempt: &mut Attempt = &mut attempts[index];
             attempt.outputs.push(output.id);
@@ -57,7 +65,7 @@ pub(super) fn index(e: &Evidence) -> Vec<Attempt> {
             // The first observed spelling labels the report entry; only Value
             // equality above decides whether another output is this proposal.
             let encoded = serde_json::to_string(value).unwrap();
-            let id = format!(
+            let base = format!(
                 "attempt:{}:{}:{}:{}:{}",
                 output.node.0,
                 slot.0,
@@ -65,10 +73,16 @@ pub(super) fn index(e: &Evidence) -> Vec<Attempt> {
                 ballot.1.0,
                 crate::tape::hash(encoded.as_bytes())
             );
+            let id = if e.replacement_report() {
+                format!("{base}:incarnation:{}", output.incarnation.0)
+            } else {
+                base
+            };
             identities.insert(key, attempts.len());
             attempts.push(Attempt {
                 id,
                 node: output.node,
+                incarnation: output.incarnation,
                 ballot: *ballot,
                 slot: *slot,
                 value: value.clone(),
@@ -206,7 +220,9 @@ pub(super) fn finish(
                 && *slot == attempt.slot
             {
                 let exact = *ballot == attempt.ballot && *value == attempt.value;
-                let classification = if !exact {
+                let classification = if e.input_incarnation(*id) != attempt.incarnation {
+                    "other_incarnation"
+                } else if !exact {
                     "mismatching"
                 } else if matched.insert(envelope.from) {
                     "matching"
@@ -225,17 +241,26 @@ pub(super) fn finish(
                 && nack["attempt_id"] == attempt.id
             {
                 let mut value = nack.clone();
-                value["classification"] = json!(if envelope.to == attempt.node {
-                    "matching"
-                } else {
-                    "mismatching"
-                });
+                value["classification"] =
+                    json!(if e.input_incarnation(*id) != attempt.incarnation {
+                        "other_incarnation"
+                    } else if envelope.to == attempt.node {
+                        "matching"
+                    } else {
+                        "mismatching"
+                    });
                 value["eligible"] = json!(e.header_acceptors.contains(&envelope.from));
                 value["to"] = json!(envelope.to);
                 reply = Some(value);
             }
-            if let Some(reply) = reply {
+            if let Some(mut reply) = reply {
+                if e.replacement_report() {
+                    reply["to_incarnation"] = json!(e.input_incarnation(*id));
+                    reply["from_incarnation"] =
+                        json!(e.outputs[&envelope.parent_desire_id].incarnation);
+                }
                 if envelope.to == attempt.node
+                    && e.input_incarnation(*id) == attempt.incarnation
                     && let Some(replies) = by_acceptor.get_mut(&envelope.from)
                 {
                     replies.push(reply);
@@ -347,6 +372,9 @@ pub(super) fn finish(
             "resolution":{"state":if exact.is_some() {"exact_choice"} else if world_open {"world_open"} else {"unresolved"},
                 "exact_choice":exact.is_some(),"world_open":world_open,"attribution_uncertain":attribution_uncertain,"whole_world_empty":whole_world_empty,
                 "reason":"No reply is not refusal; Nack is not defeat. Historical exact choice and attributed open work are independent. An unresolved empty-world proposal is not a promise of future progress or permanent loss."}}));
+        if e.replacement_report() {
+            report.last_mut().unwrap()["incarnation"] = json!(attempt.incarnation);
+        }
     }
     (report, observations)
 }

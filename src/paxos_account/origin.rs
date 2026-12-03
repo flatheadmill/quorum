@@ -127,6 +127,10 @@ pub(super) fn adoption_ancestry(
             source["message_id"] = json!(output.message_id);
             source["report_input_id"] = json!(report.input);
             source["send_admission_line"] = json!(output.attempt_line);
+            if e.replacement_report() {
+                source["from_incarnation"] = json!(output.incarnation);
+                source["to_incarnation"] = json!(e.input_incarnation(report.input));
+            }
         }
         let mut path_support = vec![report.dispatch];
         let mut path_counterevidence = Vec::new();
@@ -188,7 +192,7 @@ pub(super) fn adoption_ancestry(
                         .iter()
                         .any(|finding| finding["id"].as_str() == Some(id.as_str()))
                 });
-                if e.config(report.envelope.from).is_none() {
+                if e.config_at(report.envelope.from, admission).is_none() {
                     let config_gap = format!("config:{}", report.envelope.from.0);
                     if e.findings
                         .iter()

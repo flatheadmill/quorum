@@ -18,9 +18,16 @@ pub enum InitialState {
     Empty,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Contract {
+    #[serde(rename = "replacement-without-borrowed-memory/1")]
+    Replacement,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub contract: Contract,
     pub acceptors: Vec<NodeId>,
     pub learners: Vec<NodeId>,
     pub proposers: Vec<NodeId>,
@@ -97,9 +104,17 @@ enum Message<V = Value> {
     },
 }
 
-#[derive(Serialize)]
-#[serde(tag = "record", rename_all = "snake_case")]
-enum Record<'a> {
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "record",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    bound(deserialize = "V: Deserialize<'de>")
+)]
+enum Record<V = Value> {
+    CampaignReserved {
+        ballot: Ballot,
+    },
     Promised {
         from_slot: Slot,
         ballot: Ballot,
@@ -107,7 +122,8 @@ enum Record<'a> {
     Accepted {
         slot: Slot,
         ballot: Ballot,
-        value: &'a Value,
+        #[serde(deserialize_with = "required")]
+        value: V,
     },
 }
 
@@ -133,13 +149,14 @@ pub struct MultiPaxosNode {
     node_id: NodeId,
     config: Config,
     quorum: usize,
-    crashed: bool,
 
     // Acceptor state: one watermark for the configured, unchanging suffix.
     promised: Option<Ballot>,
     accepted: BTreeMap<Slot, AcceptedValue>,
 
     // Proposer state: the first quorum freezes adoption for this sole campaign.
+    campaign_round: u64,
+    activated: bool,
     campaign: Option<Campaign>,
     waiting: VecDeque<Value>,
     next_slot: Slot,
@@ -180,7 +197,11 @@ fn learn(ctx: &mut Context, learned: &mut BTreeMap<Slot, Value>, slot: Slot, val
 }
 
 impl MultiPaxosNode {
-    pub fn new(node_id: NodeId, mut config: Config) -> Result<Self> {
+    pub fn new(node_id: NodeId, config: Config) -> Result<Self> {
+        Self::restore(node_id, config, &[])
+    }
+
+    pub fn restore(node_id: NodeId, mut config: Config, records: &[Value]) -> Result<Self> {
         members(&mut config.acceptors)?;
         members(&mut config.learners)?;
         members(&mut config.proposers)?;
@@ -193,14 +214,99 @@ impl MultiPaxosNode {
         {
             return Err("Multi-Paxos node or active proposer is not a configured member".into());
         }
+        let mut promised = None;
+        let mut accepted: BTreeMap<Slot, AcceptedValue> = BTreeMap::new();
+        let mut reserved = None;
+        for (index, value) in records.iter().enumerate() {
+            let invalid = |reason: &str| format!("Multi-Paxos record {index}: {reason}");
+            let record = Record::<Value>::deserialize(value)
+                .map_err(|error| invalid(&format!("invalid record: {error}")))?;
+            match record {
+                Record::CampaignReserved { ballot } => {
+                    if config.active_proposer != Some(node_id) || ballot.1 != node_id {
+                        return Err(invalid(
+                            "campaign reservation is not owned by the active local proposer",
+                        ));
+                    }
+                    if reserved.map_or(ballot.0 != config.initial_round, |round| ballot.0 <= round)
+                    {
+                        return Err(invalid(
+                            "campaign reservation must begin at initial_round and strictly increase",
+                        ));
+                    }
+                    reserved = Some(ballot.0);
+                }
+                Record::Promised { from_slot, ballot } => {
+                    if !contains(&config.acceptors, node_id) {
+                        return Err(invalid("promise belongs to a non-acceptor"));
+                    }
+                    if from_slot != config.from_slot {
+                        return Err(invalid("promise from_slot differs from configured suffix"));
+                    }
+                    if !contains(&config.proposers, ballot.1) {
+                        return Err(invalid("promise ballot owner is not a configured proposer"));
+                    }
+                    if promised.is_some_and(|previous| ballot <= previous) {
+                        return Err(invalid("promise watermark must strictly increase"));
+                    }
+                    promised = Some(ballot);
+                }
+                Record::Accepted {
+                    slot,
+                    ballot,
+                    value,
+                } => {
+                    if !contains(&config.acceptors, node_id) {
+                        return Err(invalid("acceptance belongs to a non-acceptor"));
+                    }
+                    if slot < config.from_slot {
+                        return Err(invalid("accepted slot precedes configured suffix"));
+                    }
+                    if !contains(&config.proposers, ballot.1) {
+                        return Err(invalid(
+                            "accepted ballot owner is not a configured proposer",
+                        ));
+                    }
+                    if promised != Some(ballot) {
+                        return Err(invalid(
+                            "acceptance requires the exact current promise watermark",
+                        ));
+                    }
+                    if let Some(previous) = accepted.get(&slot)
+                        && ballot <= previous.ballot
+                    {
+                        return Err(invalid(if previous.value != value {
+                            "conflicting acceptance at one slot and ballot"
+                        } else {
+                            "repeated acceptance at one slot and ballot"
+                        }));
+                    }
+                    accepted.insert(
+                        slot,
+                        AcceptedValue {
+                            slot,
+                            ballot,
+                            value,
+                        },
+                    );
+                }
+            }
+        }
+        let campaign_round = match reserved {
+            Some(round) => round
+                .checked_add(1)
+                .ok_or("Multi-Paxos local campaign ballot space exhausted")?,
+            None => config.initial_round,
+        };
         Ok(Self {
             node_id,
             quorum: config.acceptors.len() / 2 + 1,
             next_slot: config.from_slot,
             config,
-            crashed: false,
-            promised: None,
-            accepted: BTreeMap::new(),
+            promised,
+            accepted,
+            campaign_round,
+            activated: false,
             campaign: None,
             waiting: VecDeque::new(),
             proposals: BTreeMap::new(),
@@ -213,10 +319,16 @@ impl MultiPaxosNode {
     }
 
     fn start_campaign(&mut self, ctx: &mut Context) {
-        if self.config.active_proposer != Some(self.node_id) || self.campaign.is_some() {
+        if self.activated {
             return;
         }
-        let ballot = Ballot(self.config.initial_round, self.node_id);
+        self.activated = true;
+        if self.config.active_proposer != Some(self.node_id) {
+            return;
+        }
+        let ballot = Ballot(self.campaign_round, self.node_id);
+        // Serial draining must fulfill this identity before admitting a Prepare.
+        ctx.save(Record::<&Value>::CampaignReserved { ballot });
         self.campaign = Some(Campaign {
             ballot,
             promises: BTreeSet::new(),
@@ -253,7 +365,7 @@ impl MultiPaxosNode {
     fn promise(&mut self, ctx: &mut Context, ballot: Ballot) {
         if self.promised.is_none_or(|previous| ballot > previous) {
             self.promised = Some(ballot);
-            ctx.save(Record::Promised {
+            ctx.save(Record::<&Value>::Promised {
                 from_slot: self.config.from_slot,
                 ballot,
             });
@@ -540,12 +652,176 @@ impl Node for MultiPaxosNode {
             }
         }
     }
+}
 
-    fn crashed(&self) -> bool {
-        self.crashed
+#[cfg(test)]
+mod reconstruction_controls {
+    use super::*;
+    use crate::{DesireId, Envelope, InputId, MessageId};
+    use serde_json::json;
+
+    fn config(active: bool) -> Config {
+        Config {
+            contract: Contract::Replacement,
+            acceptors: vec![NodeId(1), NodeId(2), NodeId(3)],
+            learners: vec![NodeId(0)],
+            proposers: vec![NodeId(0), NodeId(1), NodeId(2)],
+            active_proposer: active.then_some(NodeId(0)),
+            from_slot: Slot(0),
+            initial_round: 2,
+            initial_state: InitialState::Empty,
+        }
     }
 
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
+    fn answer(node: &mut MultiPaxosNode, input: Input) -> Value {
+        let mut desires = Vec::new();
+        node.receive(&mut Context::new(node.node_id, &mut desires), &input);
+        serde_json::to_value(desires).unwrap()
+    }
+
+    fn message(node: &mut MultiPaxosNode, from: i32, payload: Value) -> Value {
+        let to = node.node_id;
+        answer(
+            node,
+            Input::Message {
+                input_id: InputId(0),
+                envelope: Envelope {
+                    message_id: MessageId(0),
+                    parent_desire_id: DesireId(0),
+                    from: NodeId(from),
+                    to,
+                    payload,
+                    send_tick: 0,
+                    deliver_tick: 0,
+                },
+            },
+        )
+    }
+
+    fn activate(node: &mut MultiPaxosNode) {
+        answer(
+            node,
+            Input::Tick {
+                input_id: InputId(0),
+                to: NodeId(0),
+            },
+        );
+    }
+
+    #[test]
+    fn omitted_acceptor_records_fail_literal_watermark_and_suffix_probes() {
+        let records = [
+            json!({"record":"promised","from_slot":0,"ballot":[4,2]}),
+            json!({"record":"accepted","slot":0,"ballot":[4,2],"value":"saved"}),
+        ];
+        let mut honest = MultiPaxosNode::restore(NodeId(1), config(false), &records).unwrap();
+        assert_eq!(
+            message(
+                &mut honest,
+                0,
+                json!({
+                    "type":"prepare","from_slot":0,"ballot":[3,0]
+                })
+            ),
+            json!([{"kind":"send","to":0,"message":{
+                "type":"nack","rejected_ballot":[3,0],"promised_ballot":[4,2]
+            }}])
+        );
+        // Deliberately wrong, test-private recovery: omit the fulfilled watermark.
+        let mut wrong = MultiPaxosNode::restore(NodeId(1), config(false), &[]).unwrap();
+        assert_eq!(
+            message(
+                &mut wrong,
+                0,
+                json!({
+                    "type":"prepare","from_slot":0,"ballot":[3,0]
+                })
+            ),
+            json!([
+                {"kind":"save","record":{"record":"promised","from_slot":0,"ballot":[3,0]}},
+                {"kind":"send","to":0,"message":{"type":"promise","from_slot":0,"ballot":[3,0],"accepted":[]}}
+            ])
+        );
+        let probe = json!({"type":"prepare","from_slot":0,"ballot":[4,2]});
+        assert_eq!(
+            message(&mut honest, 2, probe.clone()),
+            json!([{"kind":"send","to":2,"message":{
+                "type":"promise","from_slot":0,"ballot":[4,2],
+                "accepted":[{"slot":0,"ballot":[4,2],"value":"saved"}]
+            }}])
+        );
+        // Deliberately wrong, test-private recovery: omit only the acceptance.
+        let mut wrong = MultiPaxosNode::restore(NodeId(1), config(false), &records[..1]).unwrap();
+        assert_eq!(
+            message(&mut wrong, 2, probe),
+            json!([{"kind":"send","to":2,"message":{
+                "type":"promise","from_slot":0,"ballot":[4,2],"accepted":[]
+            }}])
+        );
+    }
+
+    #[test]
+    fn predecessor_client_and_reply_memory_fail_distinct_literal_probes() {
+        let records = [json!({"record":"campaign_reserved","ballot":[2,0]})];
+        let mut honest = MultiPaxosNode::restore(NodeId(0), config(true), &records).unwrap();
+        assert!(honest.campaign.is_none());
+        assert!(honest.waiting.is_empty());
+        assert!(honest.proposals.is_empty());
+        assert!(honest.learned.is_empty());
+        assert_eq!(honest.next_slot, Slot(0));
+        assert!(!honest.activated);
+        assert_eq!(honest.campaign_round, 3);
+        activate(&mut honest);
+        let mut wrong = MultiPaxosNode::restore(NodeId(0), config(true), &records).unwrap();
+        activate(&mut wrong);
+        // Deliberately wrong: retain a predecessor client without a new allowance.
+        wrong.waiting.push_back(json!("borrowed-client"));
+        let first = json!({"type":"promise","ballot":[3,0],"from_slot":0,"accepted":[]});
+        let second = first.clone();
+        assert_eq!(message(&mut honest, 1, first.clone()), json!([]));
+        assert_eq!(message(&mut wrong, 1, first), json!([]));
+        assert_eq!(message(&mut honest, 2, second.clone()), json!([]));
+        assert_eq!(
+            message(&mut wrong, 2, second),
+            json!([
+                {"kind":"send","to":1,"message":{"type":"accept","ballot":[3,0],"slot":0,"value":"borrowed-client"}},
+                {"kind":"send","to":2,"message":{"type":"accept","ballot":[3,0],"slot":0,"value":"borrowed-client"}},
+                {"kind":"send","to":3,"message":{"type":"accept","ballot":[3,0],"slot":0,"value":"borrowed-client"}}
+            ])
+        );
+
+        let receipt = json!({"type":"accepted","ballot":[2,0],"slot":0,"value":"old-proposal"});
+        assert_eq!(message(&mut honest, 2, receipt.clone()), json!([]));
+        // Deliberately wrong: retain an old campaign, proposal and quorum member.
+        wrong.campaign.as_mut().unwrap().ballot = Ballot(2, NodeId(0));
+        wrong.proposals.insert(
+            Slot(0),
+            Proposal {
+                value: json!("old-proposal"),
+                replies: BTreeSet::from([NodeId(1)]),
+                learned: false,
+            },
+        );
+        assert_eq!(
+            message(&mut wrong, 2, receipt),
+            json!([
+                {"kind":"commit","slot":0,"entry":"old-proposal"},
+                {"kind":"send","to":0,"message":{"type":"chosen","ballot":[2,0],"slot":0,"value":"old-proposal"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn borrowed_learner_guard_suppresses_required_relearning() {
+        let mut honest = MultiPaxosNode::restore(NodeId(0), config(false), &[]).unwrap();
+        let announcement = json!({"type":"chosen","ballot":[2,1],"slot":0,"value":"old-choice"});
+        assert_eq!(
+            message(&mut honest, 1, announcement.clone()),
+            json!([{"kind":"commit","slot":0,"entry":"old-choice"}])
+        );
+        // Deliberately wrong: the predecessor's volatile duplicate guard survives.
+        let mut wrong = MultiPaxosNode::restore(NodeId(0), config(false), &[]).unwrap();
+        wrong.learned.insert(Slot(0), json!("old-choice"));
+        assert_eq!(message(&mut wrong, 1, announcement), json!([]));
     }
 }

@@ -1,7 +1,7 @@
 //! Receiver behavior is checked separately from the truth of its testimony.
 use super::evidence::{Citations, Evidence, proposition};
 use super::protocol::Message;
-use crate::{Desire, DesireId, Input, InputId, NodeId, Slot};
+use crate::{Desire, DesireId, Incarnation, Input, InputId, NodeId, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,12 +17,13 @@ struct Response {
 fn response(
     e: &Evidence,
     id: InputId,
-    learned: &BTreeMap<(NodeId, Slot), (Value, usize)>,
+    learned: &BTreeMap<(NodeId, Incarnation, Slot), (Value, usize)>,
     completed_proposals: &BTreeMap<DesireId, usize>,
 ) -> Response {
     let input = &e.projection.inputs[&id];
     let node = input.to();
     let line = e.projection.input_lines[&id];
+    let incarnation = e.input_incarnation(id);
     let mut result = Response {
         expected: None,
         completed_proposal: None,
@@ -31,8 +32,8 @@ fn response(
         gaps: vec![],
         reason: "The local receiver follows its declared role and input transition; knowledge evidence is evaluated independently.",
     };
-    let Some(config) = e.config(node) else {
-        result.gaps.push(format!("config:{}", node.0));
+    let Some(config) = e.config_at(node, line) else {
+        result.gaps.extend(e.contract_gaps(node, line));
         return result;
     };
     let Input::Message { envelope, .. } = input else {
@@ -75,7 +76,7 @@ fn response(
                 result.expected = Some(vec![]);
                 return result;
             }
-            let proposal=e.outputs.values().find(|output|output.node==node && output.close_line.is_some_and(|close|close<line)
+            let proposal=e.outputs.values().find(|output|output.node==node && output.incarnation==e.input_incarnation(id) && output.close_line.is_some_and(|close|close<line)
                 && matches!(&output.message,Some(Ok(Message::Accept{ballot:b,slot:s,value:v})) if b==ballot && s==slot && v==value));
             if let Some(proposal) = proposal {
                 result
@@ -93,6 +94,7 @@ fn response(
                         .values()
                         .filter(|output| {
                             output.node == node
+                                && output.incarnation == e.input_incarnation(id)
                                 && output.close_line.is_some_and(|close| close < line)
                                 && output.message.as_ref().is_some_and(Result::is_err)
                         })
@@ -110,7 +112,11 @@ fn response(
             let mut members = BTreeSet::new();
             for (receipt, input) in &e.projection.inputs {
                 let receipt_line = e.projection.input_lines[receipt];
-                if input.to() != node || receipt_line <= issued || receipt_line > line {
+                if input.to() != node
+                    || e.input_incarnation(*receipt) != e.input_incarnation(id)
+                    || receipt_line <= issued
+                    || receipt_line > line
+                {
                     continue;
                 }
                 if let Input::Message { envelope, .. } = input
@@ -129,6 +135,7 @@ fn response(
                         .filter(|(id, input)| {
                             matches!(input, Input::Message { .. })
                                 && input.to() == node
+                                && e.input_incarnation(**id) == incarnation
                                 && e.projection.input_lines[id] > issued
                                 && e.projection.input_lines[id] < line
                                 && e.input_messages.get(id).is_some_and(Result::is_err)
@@ -154,7 +161,7 @@ fn response(
         }
     };
     let mut expected = Vec::new();
-    if let Some((prior, prior_line)) = learned.get(&(node, slot)) {
+    if let Some((prior, prior_line)) = learned.get(&(node, e.input_incarnation(id), slot)) {
         result.support.push(*prior_line);
         if prior != value {
             result.invariant_failure = true;
@@ -179,7 +186,7 @@ fn response(
 }
 
 pub(super) fn evaluate(e: &Evidence) -> (Vec<Value>, Vec<Value>) {
-    let mut learned = BTreeMap::<(NodeId, Slot), (Value, usize)>::new();
+    let mut learned = BTreeMap::<(NodeId, Incarnation, Slot), (Value, usize)>::new();
     // A proposal's first quorum is distinct from closed slot/value assertions.
     // The first matching Accept desire identifies the exact proposal tuple.
     let mut completed_proposals = BTreeMap::<DesireId, usize>::new();
@@ -233,15 +240,20 @@ pub(super) fn evaluate(e: &Evidence) -> (Vec<Value>, Vec<Value>) {
                     continue;
                 };
                 let output = &e.outputs[output_id];
-                if let Some((prior, prior_line)) = learned.get(&(answer.node, *slot)) {
+                if let Some((prior, prior_line)) =
+                    learned.get(&(answer.node, answer.incarnation, *slot))
+                {
                     let name = if prior == entry {
                         "learning_dedup"
                     } else {
                         "learning_consistency"
                     };
-                    obligations.push(proposition(name, "validity", json!({"node":answer.node,"slot":slot,"value":entry,"desire_id":output.id}), line, if e.config(answer.node).is_some() {"violated"} else {"indeterminate"}, Citations { support: vec![*prior_line,output.desire_line,line], counterevidence: vec![*prior_line,output.desire_line,line], gaps: if e.config(answer.node).is_none() {vec![format!("config:{}",answer.node.0)]} else {vec![]} }, "A closed local learning assertion neither repeats an already learned slot/value nor replaces it with a different value."));
+                    obligations.push(proposition(name, "validity", json!({"node":answer.node,"slot":slot,"value":entry,"desire_id":output.id}), line, if e.config_at(answer.node,line).is_some() {"violated"} else {"indeterminate"}, Citations { support: vec![*prior_line,output.desire_line,line], counterevidence: vec![*prior_line,output.desire_line,line], gaps: if e.config_at(answer.node,line).is_none() {vec![format!("config:{}",answer.node.0)]} else {vec![]} }, "A closed local learning assertion neither repeats an already learned slot/value nor replaces it with a different value."));
                 } else {
-                    learned.insert((answer.node, *slot), (entry.clone(), output.desire_line));
+                    learned.insert(
+                        (answer.node, answer.incarnation, *slot),
+                        (entry.clone(), output.desire_line),
+                    );
                 }
             }
         }

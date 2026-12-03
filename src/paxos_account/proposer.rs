@@ -2,7 +2,7 @@
 use super::attempts::Attempt;
 use super::evidence::{Citations, Evidence, proposition};
 use super::protocol::{Accepted, Ballot, Message};
-use crate::{Desire, DesireId, Input, InputId, NodeId, Slot};
+use crate::{Desire, DesireId, Incarnation, Input, InputId, NodeId, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -50,6 +50,7 @@ struct ValueCount {
 }
 #[derive(Default)]
 struct Proposer {
+    boundary: usize,
     first_tick: Option<InputId>,
     campaigns: BTreeMap<Ballot, Campaign>,
     prepare_inputs: BTreeMap<Ballot, InputId>,
@@ -157,10 +158,11 @@ fn gap_premise(
 }
 
 fn with_configuration(e: &Evidence, node: NodeId, report: Value) -> Value {
+    let boundary = report["boundary_line"].as_u64().unwrap() as usize;
     let unavailable = gap_premise(
         e,
         "configuration",
-        &config_gap(e, node),
+        &e.contract_gaps(node, boundary),
         "The proposer declaration is unreadable, so its configured role, activation and bounded-campaign contract are unavailable.",
     );
     with_unavailable(report, &unavailable)
@@ -175,7 +177,7 @@ fn map_premises(
     let mut unavailable = gap_premise(
         e,
         "configuration",
-        &config_gap(e, node),
+        &e.contract_gaps(node, state.boundary),
         "The proposer declaration is unreadable, so its campaign and initial-state premises are unavailable.",
     );
     let campaign = state.campaigns.get(&ballot);
@@ -290,10 +292,17 @@ fn drain(e: &Evidence, state: &Proposer, node: NodeId, ballot: Ballot) -> Drain 
 pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, Vec<Value>) {
     let mut obligations = Vec::new();
     let mut observations = Vec::new();
-    let mut states: BTreeMap<NodeId, Proposer> = e
+    let mut states: BTreeMap<(NodeId, Incarnation), Proposer> = e
         .claimed
         .iter()
-        .map(|node| (*node, Proposer::default()))
+        .flat_map(|node| {
+            e.projection
+                .lifetimes
+                .get(node)
+                .into_iter()
+                .flatten()
+                .map(move |life| ((*node, life.incarnation), Proposer::default()))
+        })
         .collect();
     let mut drains = BTreeMap::<InputId, Drain>::new();
     let mut report_handling =
@@ -309,27 +318,22 @@ pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, V
             let id: InputId = row.get("input_id").unwrap();
             let input = &e.projection.inputs[&id];
             let node = input.to();
-            let Some(state) = states.get_mut(&node) else {
+            let Some(state) = states.get_mut(&(node, e.input_incarnation(id))) else {
                 continue;
             };
-            let config = e.config(node);
+            let config = e.config_at(node, line);
+            state.boundary = line;
             match input {
                 Input::Tick { .. } => {
                     if state.first_tick.is_none() {
                         state.first_tick = Some(id);
                         if let Some(config) = config
                             && config.active_proposer == Some(node)
+                            && let Some(ballot) = e.next_ballot(node, line)
                         {
-                            state
-                                .campaigns
-                                .entry(Ballot(config.initial_round, node))
-                                .or_insert_with(|| {
-                                    Campaign::new(
-                                        config.from_slot,
-                                        line,
-                                        state.campaign_gaps.clone(),
-                                    )
-                                });
+                            state.campaigns.entry(ballot).or_insert_with(|| {
+                                Campaign::new(config.from_slot, line, state.campaign_gaps.clone())
+                            });
                         }
                     }
                 }
@@ -489,27 +493,36 @@ pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, V
             let id: InputId = row.get("input_id").unwrap();
             let answer = &e.projection.answers[&id];
             let node = answer.node;
-            let Some(state) = states.get_mut(&node) else {
+            let Some(state) = states.get_mut(&(node, e.input_incarnation(id))) else {
                 continue;
             };
-            let config = e.config(node);
+            let config = e.config_at(node, line);
             let input = &e.projection.inputs[&id];
             let input_line = e.projection.input_lines[&id];
             if matches!(input, Input::Tick { .. }) {
                 let first = state.first_tick == Some(id);
-                let expected=config.map(|config| {
+                let expected=config.and_then(|config| {
                     if first && config.active_proposer==Some(node) {
-                        config.acceptors.iter().map(|to|Desire::Send{to:*to,message:json!({"type":"prepare","ballot":Ballot(config.initial_round,node),"from_slot":config.from_slot})}).collect::<Vec<_>>()
-                    } else {vec![]}
+                        let ballot = e.next_ballot(node, input_line)?;
+                        let mut desires = Vec::new();
+                        if config.contract.is_some() {
+                            desires.push(Desire::Save { record: json!({"record":"campaign_reserved","ballot":ballot}) });
+                        }
+                        desires.extend(config.acceptors.iter().map(|to|Desire::Send{to:*to,message:json!({"type":"prepare","ballot":ballot,"from_slot":config.from_slot})}));
+                        Some(desires)
+                    } else {Some(vec![])}
                 });
-                let condition = expected.as_ref().map(|expected| {
-                    answer
-                        .desires
-                        .iter()
-                        .map(|(_, desire)| desire)
-                        .eq(expected.iter())
-                });
-                obligations.push(with_configuration(e, node, proposition("activation", "workload", json!({"node":node,"input_id":id,"input_line":input_line,"first_tick":first}), line, verdict(condition), Citations { support: vec![1,input_line,line], counterevidence: counter(condition,line), gaps: config_gap(e,node) }, "Only the first dispatched Tick starts the one self-activated campaign, using this node's configured round; other/null activations and later Ticks return no new campaign.")));
+                let condition = expected
+                    .as_ref()
+                    .map(|expected| {
+                        answer
+                            .desires
+                            .iter()
+                            .map(|(_, desire)| desire)
+                            .eq(expected.iter())
+                    })
+                    .or_else(|| config.map(|_| false));
+                obligations.push(with_configuration(e, node, proposition("activation", "workload", json!({"node":node,"input_id":id,"input_line":input_line,"first_tick":first}), line, verdict(condition), Citations { support: vec![1,input_line,line], counterevidence: counter(condition,line), gaps: config_gap(e,node) }, if e.replacement(node) { "Only this incarnation's first Tick activates its configured local proposer, returning the licensed fresh local reservation first and then the Prepare broadcast. Later Ticks do not retry; predecessor activation is not inherited." } else { "Only the first dispatched Tick starts the one self-activated campaign, using this node's configured round; other/null activations and later Ticks return no new campaign." })));
                 if !first {
                     let condition = config.map(|_| answer.desires.is_empty());
                     obligations.push(with_configuration(
@@ -663,7 +676,7 @@ pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, V
             if !e.claimed.contains(&node) {
                 continue;
             }
-            let config = e.config(node);
+            let config = e.config_at(node, line);
             let authority = config.map(|config| {
                 config.proposers.contains(&node)
                     && ballot.1 == node
@@ -678,7 +691,7 @@ pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, V
             obligations.push(with_configuration(e, node, proposition("proposer_authority", "validity", json!({"node":node,"ballot":ballot,"desire_id":output.id}), line, verdict(authority), Citations { support: vec![1,output.desire_line,line], counterevidence: counter(authority,line), gaps: config_gap(e,node) }, "The authoritative sending node is a configured proposer, owns the ballot and uses its declared suffix. Ownership does not change what acceptance or knowledge evidence says.")));
             if let Some(&index) = output_attempt.get(&output.id) {
                 let attempt = &mut attempts[index];
-                let state = &states[&node];
+                let state = &states[&(node, output.incarnation)];
                 let campaign = state.campaigns.get(&attempt.ballot);
                 let input_line = e.projection.input_lines[&output.input];
                 let known = campaign
@@ -802,19 +815,20 @@ pub(super) fn evaluate(e: &Evidence, attempts: &mut [Attempt]) -> (Vec<Value>, V
                 "reason":"The originating actor declares no Multi-Paxos contract or initial client/campaign inventory. Its scoped Accept remains visible, without inventing sender workload verdicts or adoption credit."});
             continue;
         }
-        let state = &states[&node];
+        let state = &states[&(node, output.incarnation)];
         let gaps: Vec<_> = e
             .outputs
             .values()
             .filter(|candidate| {
                 candidate.node == node
                     && candidate.desire_line < output.desire_line
+                    && candidate.incarnation == output.incarnation
                     && candidate.message.as_ref().is_some_and(Result::is_err)
                     && e.claimed.contains(&node)
             })
             .map(|candidate| format!("send:{}", candidate.id.0))
             .collect();
-        let condition = if e.config(node).is_none() {
+        let condition = if e.config_at(node, output.desire_line).is_none() {
             None
         } else if prior.is_some() {
             Some(false)
@@ -899,7 +913,7 @@ fn allocate(
     obligations: &mut Vec<Value>,
 ) {
     let output = &e.outputs[&attempt.first];
-    let config = e.config(attempt.node);
+    let config = e.config_at(attempt.node, line);
     let campaign = state.campaigns.get(&attempt.ballot);
     let map_unavailable = map_premises(e, state, attempt.node, attempt.ballot);
     let map_known = map_unavailable.is_empty();
@@ -1021,7 +1035,11 @@ fn allocate(
                     counterevidence: counter(count_condition, line),
                     gaps: vec![],
                 },
-                "Client-origin counts are cumulative per proposer and exact JSON value at first closed allocation. One proposal broadcast counts once; adoption consumes none; no count transfers from another proposer.",
+                if e.replacement(attempt.node) {
+                    "Client-origin counts are cumulative within this proposer incarnation and exact JSON value at first closed allocation. A predecessor's clients grant no allowance; historically adopted values retain their independent ancestry and consume none."
+                } else {
+                    "Client-origin counts are cumulative per proposer and exact JSON value at first closed allocation. One proposal broadcast counts once; adoption consumes none; no count transfers from another proposer."
+                },
             ),
             &count_unavailable,
         ),
@@ -1065,7 +1083,11 @@ fn allocate(
                     counterevidence: counter(fifo, line),
                     gaps: vec![],
                 },
-                "A new slot is the next locally unproposed suffix slot. A nonempty FIFO supplies fresh values in order; adoption leaves its head untouched. Equal JSON values, not invented request identities, are counted.",
+                if e.replacement(attempt.node) {
+                    "A new incarnation resets its suffix allocation cursor and FIFO. A newly received client supplies a fresh value; adoption leaves its head untouched. Predecessor queued clients and allocations are not successor premises."
+                } else {
+                    "A new slot is the next locally unproposed suffix slot. A nonempty FIFO supplies fresh values in order; adoption leaves its head untouched. Equal JSON values, not invented request identities, are counted."
+                },
             ),
             &fifo_unavailable,
         ),

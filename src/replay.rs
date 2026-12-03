@@ -3,6 +3,7 @@ use crate::projection::{Projection, Tape};
 use crate::tape::{Implementation, NodeSpec};
 use crate::{Context, Desire, InputId, Node, NodeId, Result};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +25,7 @@ pub struct Report {
 pub fn replay(
     tape: &Tape,
     mode: Mode,
-    mut factory: impl FnMut(&NodeSpec) -> Result<Box<dyn Node>>,
+    mut factory: impl FnMut(&NodeSpec, &[Value]) -> Result<Box<dyn Node>>,
 ) -> Result<Report> {
     let header = tape
         .projection
@@ -49,17 +50,39 @@ pub fn replay(
                     .iter()
                     .find(|s| s.node == id)
                     .ok_or("spawn is not configured")?;
-                let node = factory(spec)?;
-                if node.crashed() {
-                    return Err("factory returned a crashed initial node".into());
-                }
+                let node = factory(spec, &[])?;
                 nodes.insert(id, node);
             }
-            "crash" | "recover" => {
+            "crash" => {
                 nodes
-                    .get_mut(&row.get::<NodeId>("node")?)
-                    .ok_or("lifecycle without node")?
-                    .set_crashed(row.what == "crash");
+                    .remove(&row.get::<NodeId>("node")?)
+                    .ok_or("crash without live replay inhabitant")?;
+            }
+            "recover" => {
+                if header.schema != 2 {
+                    return Err("retained-state recovery is historical only".into());
+                }
+                let id: NodeId = row.get("node")?;
+                let spec = header
+                    .nodes
+                    .iter()
+                    .find(|spec| spec.node == id)
+                    .ok_or("recovery is not configured")?;
+                let records = projected
+                    .persistent
+                    .get(&id)
+                    .ok_or("recovery without local storage")?;
+                let constructed = factory(spec, records);
+                match (row.get::<String>("outcome")?.as_str(), constructed) {
+                    ("fulfilled", Ok(node)) => {
+                        if nodes.insert(id, node).is_some() {
+                            return Err("recovery replaced a live replay process".into());
+                        }
+                    }
+                    ("failed", Err(error))
+                        if row.get::<Option<String>>("reason")?.as_ref() == Some(&error) => {}
+                    _ => return Err("reconstruction diverges from the recorded outcome".into()),
+                }
             }
             "dispatch" => {
                 let input = row.input()?;
@@ -67,9 +90,6 @@ pub fn replay(
                 let node = nodes
                     .get_mut(&input.to())
                     .ok_or("dispatch without inhabitant")?;
-                if node.crashed() {
-                    return Err("dispatch to crashed replay inhabitant".into());
-                }
                 node.receive(&mut Context::new(input.to(), &mut desires), &input);
                 answer = Some((input.input_id(), desires));
                 dispatched += 1;

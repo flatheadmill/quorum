@@ -2,12 +2,13 @@
 use super::protocol::{self, Ballot, Config, Message, Record};
 use crate::projection::Projection;
 use crate::tape::{self, Event};
-use crate::{Desire, DesireId, Input, InputId, MessageId, NodeId, Slot};
+use crate::{Desire, DesireId, Incarnation, Input, InputId, MessageId, NodeId, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Output {
     pub node: NodeId,
+    pub incarnation: Incarnation,
     pub input: InputId,
     pub id: DesireId,
     pub desire_line: usize,
@@ -40,6 +41,7 @@ pub(super) struct Evidence {
     pub valid_prefix_bytes: usize,
     pub world_error: Option<Value>,
     pub claimed: BTreeSet<NodeId>,
+    replacement_nodes: BTreeSet<NodeId>,
     pub configs: BTreeMap<NodeId, Result<Config, String>>,
     pub header_acceptors: BTreeSet<NodeId>,
     pub outputs: BTreeMap<DesireId, Output>,
@@ -84,6 +86,7 @@ impl Evidence {
             world_error,
             claimed: BTreeSet::new(),
             configs: BTreeMap::new(),
+            replacement_nodes: BTreeSet::new(),
             header_acceptors: BTreeSet::new(),
             outputs: BTreeMap::new(),
             input_messages: BTreeMap::new(),
@@ -100,6 +103,11 @@ impl Evidence {
                 .extend(header.acceptors.iter().copied());
             for spec in &header.nodes {
                 if spec.algorithm == "multi-paxos" {
+                    if spec.config.get("contract").and_then(Value::as_str)
+                        == Some("replacement-without-borrowed-memory/1")
+                    {
+                        self.replacement_nodes.insert(spec.node);
+                    }
                     self.claimed.insert(spec.node);
                     self.configs
                         .insert(spec.node, protocol::config(spec.node, &spec.config));
@@ -117,13 +125,25 @@ impl Evidence {
                     let position = positions.entry(input).or_default();
                     let (message, record) = match &desire {
                         Desire::Send { message, .. } => (Some(protocol::peer(message)), None),
-                        Desire::Save { record } => (None, Some(protocol::record(record))),
+                        Desire::Save { record } => {
+                            let node: NodeId = row.get("node").unwrap();
+                            let parsed = if !self.replacement_nodes.contains(&node)
+                                && record.get("record").and_then(Value::as_str)
+                                    == Some("campaign_reserved")
+                            {
+                                Err("unknown durable record type \"campaign_reserved\"".into())
+                            } else {
+                                protocol::record(record)
+                            };
+                            (None, Some(parsed))
+                        }
                         Desire::Commit { .. } => (None, None),
                     };
                     self.outputs.insert(
                         id,
                         Output {
                             node: row.get("node").unwrap(),
+                            incarnation: self.projection.answers[&input].incarnation,
                             input,
                             id,
                             desire_line: line,
@@ -343,6 +363,35 @@ impl Evidence {
             }
             finding["occurrence_lines"] = json!(occurrences);
         }
+        for (offset, row) in self.rows.iter().enumerate() {
+            if row.what != "recover" {
+                continue;
+            }
+            let node: NodeId = row.get("node").unwrap();
+            let Some(config) = self.config(node) else {
+                continue;
+            };
+            let reason = match (
+                config.contract.is_some(),
+                row.fields["model"].as_str().unwrap(),
+            ) {
+                (false, "reconstructed") => {
+                    "The historical bounded contract does not declare reconstructed recovery."
+                }
+                (true, "retained_state") => {
+                    "Retained-state recovery does not witness the reconstruction required by the replacement contract."
+                }
+                _ => continue,
+            };
+            let id = format!("recovery:{}:{}", node.0, offset + 1);
+            findings.insert(id.clone(), json!({
+                "id":id,"kind":"unsupported_recovery","node":node,"first_line":offset+1,
+                "occurrence_lines":[offset+1],"world_identity":{"node":node,"recovery_line":offset+1},
+                "failed_shape":"Protocol contract",
+                "reason":reason,
+                "affected_premises":["contract","activation","received_knowledge","client_counts","fifo","initial_state"]
+            }));
+        }
         self.findings = findings.into_values().collect();
         self.findings.sort_by(|a, b| {
             a["first_line"]
@@ -356,6 +405,91 @@ impl Evidence {
         self.configs
             .get(&node)
             .and_then(|config| config.as_ref().ok())
+    }
+    pub fn replacement(&self, node: NodeId) -> bool {
+        self.config(node)
+            .is_some_and(|config| config.contract.is_some())
+    }
+    pub fn replacement_report(&self) -> bool {
+        !self.replacement_nodes.is_empty()
+    }
+    pub fn config_at(&self, node: NodeId, boundary: usize) -> Option<&Config> {
+        let config = self.config(node)?;
+        if self.findings.iter().any(|finding| {
+            finding["kind"] == "unsupported_recovery"
+                && finding["node"] == json!(node)
+                && finding["first_line"]
+                    .as_u64()
+                    .is_some_and(|line| line <= boundary as u64)
+        }) {
+            None
+        } else {
+            Some(config)
+        }
+    }
+    pub fn contract_gaps(&self, node: NodeId, boundary: usize) -> Vec<String> {
+        if self.config(node).is_none() {
+            return self
+                .claimed
+                .contains(&node)
+                .then(|| format!("config:{}", node.0))
+                .into_iter()
+                .collect();
+        }
+        self.findings
+            .iter()
+            .filter(|finding| {
+                finding["kind"] == "unsupported_recovery"
+                    && finding["node"] == json!(node)
+                    && finding["first_line"]
+                        .as_u64()
+                        .is_some_and(|line| line <= boundary as u64)
+            })
+            .filter_map(|finding| finding["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+    pub fn incarnation_at(&self, node: NodeId, boundary: usize) -> Incarnation {
+        self.projection
+            .lifetimes
+            .get(&node)
+            .and_then(|lifetimes| {
+                lifetimes
+                    .iter()
+                    .rev()
+                    .find(|life| life.start_line <= boundary)
+            })
+            .map_or(Incarnation(0), |life| life.incarnation)
+    }
+    pub fn input_incarnation(&self, input: InputId) -> Incarnation {
+        self.projection.answers[&input].incarnation
+    }
+    pub fn same_lifetime(&self, node: NodeId, first: usize, second: usize) -> bool {
+        self.incarnation_at(node, first) == self.incarnation_at(node, second)
+    }
+    pub fn next_ballot(&self, node: NodeId, boundary: usize) -> Option<Ballot> {
+        let config = self.config_at(node, boundary)?;
+        if config.contract.is_none() {
+            return Some(Ballot(config.initial_round, node));
+        }
+        let highest = self
+            .outputs
+            .values()
+            .filter_map(|output| {
+                if output.node == node
+                    && output.outcome.as_deref() == Some("fulfilled")
+                    && output.result_line.is_some_and(|line| line < boundary)
+                    && let Some(Ok(Record::CampaignReserved { ballot })) = &output.record
+                    && ballot.1 == node
+                {
+                    Some(ballot.0)
+                } else {
+                    None
+                }
+            })
+            .max();
+        highest
+            .map_or(Some(config.initial_round), |round| round.checked_add(1))
+            .map(|round| Ballot(round, node))
     }
     pub fn last_line(&self) -> usize {
         self.rows.len()
@@ -384,6 +518,14 @@ impl Evidence {
             (_, _, Some("refused"), _) => ("refused", false),
             _ => ("fulfilled", false),
         };
+        if self
+            .projection
+            .abandoned
+            .get(&output.input)
+            .is_some_and(|ids| ids.contains(&output.id))
+        {
+            return json!({"state":"abandoned","world_open":false,"blocking_refusal_line":blocking});
+        }
         json!({"state":state,"world_open":open,"blocking_refusal_line":blocking})
     }
     pub fn finding_id_for_input(&self, id: InputId) -> String {
@@ -400,6 +542,11 @@ impl Evidence {
                 (matches!(input, Input::Message { .. })
                     && input.to() == node
                     && self.projection.input_lines[id] < before
+                    && self.same_lifetime(
+                        node,
+                        self.projection.input_lines[id],
+                        before.saturating_sub(1),
+                    )
                     && self.input_messages.get(id).is_some_and(Result::is_err))
                 .then(|| self.finding_id_for_input(*id))
                 .filter(|id| {

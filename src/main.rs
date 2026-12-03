@@ -10,16 +10,15 @@ use std::{env, fs, io};
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str).unwrap_or("raft") {
-        "raft" | "ping-pong" | "calm" | "duel-inclusion" | "duel-exclusion" => {
-            scenarios::capture(
-                args.first().map(String::as_str).unwrap_or("raft"),
-                Box::new(io::stdout()),
-            )?;
+        "scenarios" => {
+            for scenario in scenarios::names() {
+                println!("{scenario}");
+            }
         }
         "capture" => {
             if args.len() != 3 {
                 return Err(
-                    "usage: quorum capture <raft|ping-pong|calm|duel-inclusion|duel-exclusion> <tape.jsonl>"
+                    "usage: quorum capture <scenario> <tape.jsonl>; run quorum scenarios for names"
                         .into(),
                 );
             }
@@ -69,9 +68,11 @@ fn run() -> Result<()> {
                 "vote" => serde_json::to_value(vote::verify(&tape)?).unwrap(),
                 "prefixes" => {
                     let mut classes = std::collections::BTreeMap::new();
-                    for end in 0..=tape.rows.len() {
-                        let p = Projection::from_rows(&tape.rows[..end])?;
-                        *classes.entry(p.tail()).or_insert(0usize) += 1;
+                    let mut projection = Projection::default();
+                    *classes.entry(projection.tail()).or_insert(0usize) += 1;
+                    for row in &tape.rows {
+                        projection.apply(row)?;
+                        *classes.entry(projection.tail()).or_insert(0usize) += 1;
                     }
                     json!({"source_sha256":tape.sha256,"prefixes":tape.rows.len()+1,"tail_classes":classes})
                 }
@@ -79,10 +80,12 @@ fn run() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
+        scenario if scenarios::names().any(|name| name == scenario) => {
+            scenarios::capture(scenario, Box::new(io::stdout()))?;
+        }
         _ => {
             return Err(
-                "usage: quorum [raft|ping-pong|calm|duel-inclusion|duel-exclusion|capture|inspect|replay|diagnose|vote|prefixes|paxos-account]"
-                    .into(),
+                "usage: quorum <scenario>|scenarios|capture|inspect|replay|diagnose|vote|prefixes|paxos-account".into(),
             );
         }
     }

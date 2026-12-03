@@ -12,23 +12,30 @@ fn config(acceptors: &[i32], members: &[i32], active: Option<i32>, round: u64) -
     })
 }
 
-fn simulator(specs: Vec<NodeSpec>, ticks: bool) -> Simulator {
-    Simulator::new(
-        Header::new(
-            "paxos-account-self-check",
-            42,
-            WorldConfig {
-                base_latency: 1,
-                jitter: 0,
-                tick_interval: u64::from(ticks),
-                deadlock_threshold: 200,
-            },
-            specs,
-            vec![NodeId(0), NodeId(1), NodeId(2)],
-        ),
-        Box::new(io::sink()),
-    )
-    .unwrap()
+fn simulator(
+    specs: Vec<NodeSpec>,
+    ticks: bool,
+    factory: impl FnMut(&NodeSpec, &[Value]) -> quorum::Result<Box<dyn Node>> + 'static,
+) -> Simulator {
+    let replacement = specs
+        .iter()
+        .any(|spec| spec.config.get("contract").is_some());
+    let mut header = Header::new(
+        "paxos-account-self-check",
+        42,
+        WorldConfig {
+            base_latency: 1,
+            jitter: 0,
+            tick_interval: u64::from(ticks),
+            deadlock_threshold: 200,
+        },
+        specs,
+        vec![NodeId(0), NodeId(1), NodeId(2)],
+    );
+    if replacement {
+        header.schema = 2;
+    }
+    Simulator::new(header, Box::new(io::sink()), factory).unwrap()
 }
 
 fn capture(name: &str, rows: &[Event]) -> Value {
@@ -118,6 +125,7 @@ fn real_five_member_history_explains_conflicting_header_certificates() {
                 if node == 4 { 2 } else { 1 },
             );
             declaration["proposers"] = json!([0, 4]);
+            declaration["contract"] = json!("replacement-without-borrowed-memory/1");
             NodeSpec {
                 node: NodeId(node),
                 algorithm: "multi-paxos".into(),
@@ -125,18 +133,16 @@ fn real_five_member_history_explains_conflicting_header_certificates() {
             }
         })
         .collect();
-    let mut sim = simulator(specs.clone(), true);
+    let mut sim = simulator(specs.clone(), true, scenarios::factory);
     for spec in &specs[..4] {
-        sim.spawn(spec.node, scenarios::factory(spec).unwrap())
-            .unwrap();
+        sim.spawn(spec.node).unwrap();
     }
     sim.client_message(NodeId(0), propose(json!("x"))).unwrap();
     sim.run(3).unwrap();
     sim.partition(NodeId(0), NodeId(2), 9).unwrap();
     sim.partition(NodeId(0), NodeId(3), 9).unwrap();
     sim.run(5).unwrap();
-    sim.spawn(specs[4].node, scenarios::factory(&specs[4]).unwrap())
-        .unwrap();
+    sim.spawn(specs[4].node).unwrap();
     sim.client_message(NodeId(4), propose(json!("y"))).unwrap();
     sim.partition(NodeId(0), NodeId(4), 7).unwrap();
     sim.partition(NodeId(1), NodeId(4), 7).unwrap();
@@ -205,7 +211,6 @@ fn real_five_member_history_explains_conflicting_header_certificates() {
 // campaign. They expose explanatory holes rather than trusting a node label.
 struct Saves {
     answers: BTreeMap<String, Vec<Desire>>,
-    crashed: bool,
 }
 
 impl Node for Saves {
@@ -221,12 +226,6 @@ impl Node for Saves {
                 ctx.save(record);
             }
         }
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }
 
@@ -266,7 +265,7 @@ fn conflicting_saves(
     if unrelated_mismatch {
         specs[3].config["acceptors"] = json!([0, 1, 2, 3, 4]);
     }
-    let mut sim = simulator(specs, false);
+    let mut scripts = Vec::<BTreeMap<String, Vec<Desire>>>::new();
     for node in 0..4 {
         let mut answers = BTreeMap::new();
         if node < 2 {
@@ -283,14 +282,18 @@ fn conflicting_saves(
                 answers.insert(value.into(), answer);
             }
         }
-        sim.spawn(
-            NodeId(node),
-            Box::new(Saves {
-                answers,
-                crashed: false,
-            }),
-        )
-        .unwrap();
+        scripts.push(answers);
+    }
+    let mut sim = simulator(specs, false, move |spec, saves| {
+        if !saves.is_empty() {
+            return Err("self-check scripts cannot restore durable records".into());
+        }
+        Ok(Box::new(Saves {
+            answers: scripts[spec.node.0 as usize].clone(),
+        }))
+    });
+    for node in 0..4 {
+        sim.spawn(NodeId(node)).unwrap();
     }
     for value in ["x", "y"] {
         for node in [0, 1] {

@@ -26,7 +26,6 @@ struct PeerConfig {
 struct Script {
     config: PeerConfig,
     next: usize,
-    crashed: bool,
 }
 impl Node for Script {
     fn receive(&mut self, ctx: &mut Context, input: &Input) {
@@ -42,29 +41,24 @@ impl Node for Script {
             }
         }
     }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, value: bool) {
-        self.crashed = value;
-    }
 }
-fn factory(spec: &NodeSpec) -> quorum::Result<Box<dyn Node>> {
+fn factory(spec: &NodeSpec, saves: &[Value]) -> quorum::Result<Box<dyn Node>> {
     match spec.algorithm.as_str() {
-        "multi-paxos" => Ok(Box::new(MultiPaxosNode::new(
+        "multi-paxos" => Ok(Box::new(MultiPaxosNode::restore(
             spec.node,
             serde_json::from_value(spec.config.clone()).map_err(|e| e.to_string())?,
+            saves,
         )?)),
         "receiver-script" => Ok(Box::new(Script {
             config: serde_json::from_value(spec.config.clone()).map_err(|e| e.to_string())?,
             next: 0,
-            crashed: false,
         })),
         other => Err(format!("unknown fixture algorithm {other}")),
     }
 }
 fn config(acceptors: &[i32], learner: i32, active: Option<i32>) -> Value {
     json!({
+        "contract": "replacement-without-borrowed-memory/1",
         "acceptors": acceptors,
         "learners": [learner],
         "proposers": [0, 1, 2],
@@ -116,7 +110,7 @@ fn fixture(
     });
     nodes.sort_by_key(|spec| spec.node);
     let acceptors = serde_json::from_value(config["acceptors"].clone()).unwrap();
-    let header = Header::new(
+    let mut header = Header::new(
         "multi-paxos-receiver",
         42,
         WorldConfig {
@@ -128,10 +122,11 @@ fn fixture(
         nodes,
         acceptors,
     );
-    let specs = header.nodes.clone();
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
-    for spec in specs {
-        sim.spawn(spec.node, factory(&spec).unwrap()).unwrap();
+    header.schema = 2;
+    let nodes: Vec<_> = header.nodes.iter().map(|spec| spec.node).collect();
+    let mut sim = Simulator::new(header, Box::new(io::sink()), factory).unwrap();
+    for node in nodes {
+        sim.spawn(node).unwrap();
     }
     sim
 }
@@ -1250,6 +1245,7 @@ fn required_fields_distinguish_explicit_null_from_missing_value() {
     let parsed: Config = serde_json::from_value(valid.clone()).unwrap();
     MultiPaxosNode::new(NodeId(1), parsed).unwrap();
     for field in [
+        "contract",
         "acceptors",
         "learners",
         "proposers",

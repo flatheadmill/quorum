@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{fs, io};
 
 // These are recorded-answer fixtures, not an inhabitant or replay oracle.
+#[derive(Clone)]
 struct Rule {
     from: Option<i32>,
     message: Value,
@@ -12,7 +13,6 @@ struct Rule {
 }
 struct Script {
     rules: Vec<Rule>,
-    crashed: bool,
 }
 impl Node for Script {
     fn receive(&mut self, ctx: &mut Context, input: &Input) {
@@ -32,12 +32,6 @@ impl Node for Script {
                 }
             }
         }
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }
 struct Actor {
@@ -121,7 +115,7 @@ fn fixture(actors: Vec<Actor>) -> Simulator {
         specs,
         (0..count).map(|node| NodeId(node as i32)).collect(),
     );
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
+    let mut scripts = Vec::with_capacity(count + 1);
     for (node, actor) in actors.into_iter().enumerate() {
         let mut answer: Vec<_> = actor
             .before
@@ -135,43 +129,41 @@ fn fixture(actors: Vec<Actor>) -> Simulator {
                 .into_iter()
                 .map(|record| Desire::Save { record }),
         );
-        sim.spawn(
-            NodeId(node as i32),
-            Box::new(Script {
-                rules: vec![Rule {
-                    from: Some(proposer),
-                    message: prepare.clone(),
-                    answer,
-                }],
-                crashed: false,
-            }),
-        )
-        .unwrap();
+        scripts.push(vec![Rule {
+            from: Some(proposer),
+            message: prepare.clone(),
+            answer,
+        }]);
     }
-    sim.spawn(
-        NodeId(proposer),
-        Box::new(Script {
-            rules: vec![
-                Rule {
-                    from: None,
-                    message: Value::Null,
-                    answer: (0..count)
-                        .map(|node| send(node as i32, prepare.clone()))
-                        .collect(),
-                },
-                Rule {
-                    from: Some((count / 2) as i32),
-                    message: promises[count / 2].clone(),
-                    answer: vec![send(
-                        0,
-                        json!({"type":"accept","slot":0,"ballot":[8,proposer],"value":"x"}),
-                    )],
-                },
-            ],
-            crashed: false,
-        }),
-    )
+    scripts.push(vec![
+        Rule {
+            from: None,
+            message: Value::Null,
+            answer: (0..count)
+                .map(|node| send(node as i32, prepare.clone()))
+                .collect(),
+        },
+        Rule {
+            from: Some((count / 2) as i32),
+            message: promises[count / 2].clone(),
+            answer: vec![send(
+                0,
+                json!({"type":"accept","slot":0,"ballot":[8,proposer],"value":"x"}),
+            )],
+        },
+    ]);
+    let mut sim = Simulator::new(header, Box::new(io::sink()), move |spec, saves| {
+        if !saves.is_empty() {
+            return Err("origin scripts cannot restore durable records".into());
+        }
+        Ok(Box::new(Script {
+            rules: scripts[spec.node.0 as usize].clone(),
+        }))
+    })
     .unwrap();
+    for node in 0..=count {
+        sim.spawn(NodeId(node as i32)).unwrap();
+    }
     sim.run(3).unwrap();
     sim
 }

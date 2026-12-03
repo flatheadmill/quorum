@@ -1,7 +1,10 @@
 //! Interpret complete rows, including valid unfinished prefixes. No inhabitant
 //! code runs here; fulfilled effects alone form the durable and chosen views.
 use crate::tape::{self, Event, Header, actor};
-use crate::{Desire, DesireId, Envelope, Input, InputId, MessageId, NodeId, Result, Slot};
+use crate::{
+    CrashArm, Desire, DesireId, Envelope, Incarnation, Input, InputId, MessageId, NodeId, Result,
+    Slot,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -10,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct Answer {
     pub node: NodeId,
     pub input_id: InputId,
+    pub incarnation: Incarnation,
     pub desires: Vec<(DesireId, Desire)>,
     pub closed: bool,
 }
@@ -22,7 +26,13 @@ struct Drain {
 #[derive(Clone, Debug)]
 struct Step {
     ready: VecDeque<MessageId>,
-    ticks: VecDeque<NodeId>,
+    ticks: VecDeque<(NodeId, Incarnation)>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Lifetime {
+    pub incarnation: Incarnation,
+    pub start_line: usize,
+    pub end_line: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +53,8 @@ pub struct Account {
     pub due_messages: Vec<MessageId>,
     pub due_ticks: Vec<NodeId>,
     pub no_progress_due: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_arm: Option<CrashArm>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Projection {
@@ -53,7 +65,13 @@ pub struct Projection {
     pub pending: Vec<Envelope>,
     pub arrived: BTreeMap<MessageId, Envelope>,
     pub partitions: BTreeMap<(NodeId, NodeId), u64>,
-    pub nodes: BTreeMap<NodeId, bool>, // true means crashed, with retained memory
+    pub nodes: BTreeMap<NodeId, bool>, // true means unavailable
+    pub incarnations: BTreeMap<NodeId, Incarnation>,
+    pub lifetimes: BTreeMap<NodeId, Vec<Lifetime>>,
+    pub message_incarnations: BTreeMap<MessageId, Incarnation>,
+    pub claim_incarnations: BTreeMap<NodeId, BTreeMap<Slot, Incarnation>>,
+    pub crash_arm: Option<CrashArm>,
+    pub abandoned: BTreeMap<InputId, Vec<DesireId>>,
     pub inputs: BTreeMap<InputId, Input>,
     pub input_lines: BTreeMap<InputId, usize>,
     pub answers: BTreeMap<InputId, Answer>,
@@ -106,7 +124,8 @@ impl Projection {
         Ok(())
     }
     fn consume(&mut self, row: &Event) -> Result<()> {
-        row.check_shape()?;
+        let schema = self.header.as_ref().map_or(1, |header| header.schema);
+        row.check_shape(schema)?;
         require(
             row.seq == self.rows as u64,
             "event sequence is not consecutive",
@@ -125,7 +144,7 @@ impl Projection {
                 "header is missing a required nested field",
             )?;
             require(
-                header.schema == 1 && header.clock == "logical_tick",
+                matches!(header.schema, 1 | 2) && header.clock == "logical_tick",
                 "unsupported schema or clock",
             )?;
             require(
@@ -180,18 +199,34 @@ impl Projection {
         if self.stopped.is_some() {
             require(row.what == "finalize", "execution continued after refusal")?;
         }
+        let cut_due = self.cut_due();
+        if cut_due {
+            require(
+                row.what == "crash" || row.what == "finalize",
+                "completed-effect boundary passed without its armed crash",
+            )?;
+        }
+        if self
+            .armed_answer()
+            .is_some_and(|(arm, answer)| arm.completed_results > answer.desires.len())
+        {
+            require(
+                row.what == "finalize" && row.get::<String>("reason")? == "interrupted",
+                "execution continued after an out-of-range scenario cut",
+            )?;
+        }
         if self.active.is_some() {
             require(
                 matches!(
                     row.what.as_str(),
                     "desire" | "close" | "attempt" | "result" | "finalize"
-                ),
+                ) || (row.what == "crash" && cut_due),
                 "new world activity before the current turn drained",
             )?;
         }
         // A prefix may stop before owed work. A later row cannot skip it.
         // Explicit interrupted/refused finalization records the remaining work.
-        if row.what != "finalize" && self.active.is_none() {
+        if row.what != "finalize" && self.active.is_none() && !cut_due {
             if self.no_progress_due.is_some() {
                 require(
                     row.what == "deadlock",
@@ -219,7 +254,7 @@ impl Projection {
                             && row.get::<MessageId>("message_id")? == *id,
                         "frozen ready queue must drain in order before ticks or other work",
                     )?;
-                } else if let Some(node) = step.ticks.front() {
+                } else if let Some((node, _)) = step.ticks.front() {
                     require(
                         row.what == "dispatch"
                             && row.why == "tick"
@@ -238,7 +273,65 @@ impl Projection {
             row.who == expected_actor,
             "actor does not own the witnessed operation",
         )?;
+        if schema == 2 {
+            if matches!(
+                row.what.as_str(),
+                "dispatch" | "desire" | "close" | "attempt" | "result"
+            ) {
+                let node = if row.what == "dispatch" {
+                    row.input()?.to()
+                } else {
+                    row.get("node")?
+                };
+                let incarnation = row.get("incarnation")?;
+                require(
+                    self.nodes.get(&node) == Some(&false)
+                        && self.incarnations.get(&node) == Some(&incarnation),
+                    "operation is not owned by the live incarnation",
+                )?;
+                if matches!(row.what.as_str(), "attempt" | "result") && row.why == "send" {
+                    require(
+                        row.get::<Incarnation>("from_incarnation")? == incarnation,
+                        "send source incarnation differs from its owner",
+                    )?;
+                }
+            }
+            if matches!(row.what.as_str(), "arrive" | "dispatch" | "drop") && row.why == "message" {
+                require(
+                    self.message_incarnations
+                        .get(&row.get::<MessageId>("message_id")?)
+                        == Some(&row.get("from_incarnation")?),
+                    "envelope source incarnation differs from send ancestry",
+                )?;
+                if row.what != "drop" {
+                    require(
+                        self.incarnations.get(&row.get::<NodeId>("to")?)
+                            == Some(&row.get("to_incarnation")?),
+                        "delivery names the wrong recipient incarnation",
+                    )?;
+                }
+            }
+        }
         match row.what.as_str() {
+            "arm_crash" => {
+                require(
+                    self.crash_arm.is_none() && self.step.is_none(),
+                    "crash arm already pending or step unfinished",
+                )?;
+                let arm = CrashArm {
+                    node: row.get("node")?,
+                    incarnation: row.get("incarnation")?,
+                    input_id: row.get("input_id")?,
+                    completed_results: row.get("completed_results")?,
+                };
+                self.alive(arm.node)?;
+                require(
+                    self.incarnations[&arm.node] == arm.incarnation
+                        && arm.input_id.0 >= self.next_input,
+                    "crash arm does not name a future input of the live incarnation",
+                )?;
+                self.crash_arm = Some(arm);
+            }
             "advance" => {
                 self.tick = row.when;
                 let ready = self
@@ -252,7 +345,7 @@ impl Projection {
                     self.nodes
                         .iter()
                         .filter(|(_, crashed)| !**crashed)
-                        .map(|(node, _)| *node)
+                        .map(|(node, _)| (*node, self.incarnations[node]))
                         .collect()
                 } else {
                     VecDeque::new()
@@ -271,27 +364,140 @@ impl Projection {
                     "spawn outside topology",
                 )?;
                 require(!self.nodes.contains_key(&node), "node spawned twice")?;
+                if schema == 2 {
+                    require(
+                        row.get::<Incarnation>("incarnation")? == Incarnation(0),
+                        "spawn must begin incarnation zero",
+                    )?;
+                    self.empty_lifecycle_context(row)?;
+                }
+                self.incarnations.insert(node, Incarnation(0));
+                self.lifetimes.insert(
+                    node,
+                    vec![Lifetime {
+                        incarnation: Incarnation(0),
+                        start_line: self.rows + 1,
+                        end_line: None,
+                    }],
+                );
+                self.claim_incarnations.insert(node, BTreeMap::new());
                 self.nodes.insert(node, false);
                 self.persistent.insert(node, Vec::new());
                 self.chosen.insert(node, BTreeMap::new());
             }
-            "crash" | "recover" => {
+            "crash" => {
                 let node: NodeId = row.get("node")?;
-                let state = self
-                    .nodes
+                self.alive(node)?;
+                let incarnation = self.incarnations[&node];
+                if schema == 2 {
+                    require(
+                        row.get::<Incarnation>("incarnation")? == incarnation,
+                        "crash does not end the live incarnation",
+                    )?;
+                    if let Some(cut) = row.get::<Option<CrashArm>>("cut")? {
+                        require(
+                            cut_due
+                                && self.crash_arm == Some(cut)
+                                && cut.node == node
+                                && cut.incarnation == incarnation,
+                            "crash does not match an armed completed-effect boundary",
+                        )?;
+                        let answer = &self.answers[&cut.input_id];
+                        let abandoned = row.get::<Vec<DesireId>>("abandoned_desires")?;
+                        require(
+                            abandoned.iter().copied().eq(answer
+                                .desires
+                                .iter()
+                                .skip(cut.completed_results)
+                                .map(|(id, _)| *id)),
+                            "crash does not abandon exactly the unattempted suffix",
+                        )?;
+                        require(
+                            row.get::<Option<InputId>>("input_id")?
+                                == (!abandoned.is_empty()).then_some(cut.input_id),
+                            "crash misclassifies a completed or interrupted drain",
+                        )?;
+                        if !abandoned.is_empty() {
+                            self.abandoned.insert(cut.input_id, abandoned);
+                        }
+                        self.active = None;
+                        self.crash_arm = None;
+                    } else {
+                        require(
+                            self.active.is_none() && self.step.is_none() && !cut_due,
+                            "ordinary crash cannot end unfinished work or bypass an armed cut",
+                        )?;
+                        self.empty_lifecycle_context(row)?;
+                    }
+                }
+                self.nodes.insert(node, true);
+                self.lifetimes
                     .get_mut(&node)
-                    .ok_or("lifecycle operation for absent node")?;
-                if row.what == "recover" {
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()
+                    .end_line = Some(self.rows + 1);
+                if let Some(step) = &mut self.step {
+                    step.ticks.retain(|owed| *owed != (node, incarnation));
+                }
+            }
+            "recover" => {
+                let node: NodeId = row.get("node")?;
+                require(
+                    self.nodes.get(&node) == Some(&true),
+                    "recovery requires a previously spawned crashed node",
+                )?;
+                if schema == 1 {
                     require(
                         row.get::<String>("model")? == "retained_state",
                         "honest recovery is outside this schema",
                     )?;
+                    self.nodes.insert(node, false);
+                } else {
+                    require(self.step.is_none(), "recovery during an unfinished step")?;
+                    self.empty_lifecycle_context(row)?;
+                    let previous = self.incarnations[&node];
+                    require(
+                        row.get::<Incarnation>("previous_incarnation")? == previous,
+                        "recovery predecessor differs from the ended incarnation",
+                    )?;
+                    require(
+                        row.get::<String>("model")? == "reconstructed",
+                        "schema two requires reconstructed recovery",
+                    )?;
+                    let records = &self.persistent[&node];
+                    require(
+                        row.get::<usize>("save_count")? == records.len()
+                            && row.get::<String>("save_prefix_sha256")?
+                                == tape::save_prefix_hash(records),
+                        "recovery borrowed a different durable prefix",
+                    )?;
+                    let incarnation = row.get::<Incarnation>("incarnation")?;
+                    let reason = row.get::<Option<String>>("reason")?;
+                    match row.get::<String>("outcome")?.as_str() {
+                        "fulfilled" => {
+                            let next = Incarnation(
+                                previous.0.checked_add(1).ok_or("incarnation exhausted")?,
+                            );
+                            require(
+                                incarnation == next && reason.is_none(),
+                                "successful recovery did not start exactly the next incarnation",
+                            )?;
+                            self.nodes.insert(node, false);
+                            self.incarnations.insert(node, next);
+                            self.lifetimes.get_mut(&node).unwrap().push(Lifetime {
+                                incarnation: next,
+                                start_line: self.rows + 1,
+                                end_line: None,
+                            });
+                        }
+                        "failed" => require(
+                            incarnation == previous && reason.is_some(),
+                            "failed reconstruction consumed an incarnation or omitted its reason",
+                        )?,
+                        _ => return Err("unknown reconstruction outcome".into()),
+                    }
                 }
-                require(
-                    *state != (row.what == "crash"),
-                    "lifecycle transition does not change state",
-                )?;
-                *state = row.what == "crash";
             }
             "partition" => {
                 let from: NodeId = row.get("from")?;
@@ -340,7 +546,8 @@ impl Projection {
                         )?;
                         let step = self.step.as_mut().ok_or("tick dispatch outside a step")?;
                         require(
-                            step.ready.is_empty() && step.ticks.front() == Some(&node),
+                            step.ready.is_empty()
+                                && step.ticks.front() == Some(&(node, self.incarnations[&node])),
                             "tick dispatch does not match step policy",
                         )?;
                         step.ticks.pop_front();
@@ -354,6 +561,7 @@ impl Projection {
                     id,
                     Answer {
                         node,
+                        incarnation: self.incarnations[&node],
                         input_id: id,
                         desires: Vec::new(),
                         closed: false,
@@ -413,6 +621,10 @@ impl Projection {
                         "message identity is not consecutive",
                     )?;
                     self.next_message += 1;
+                    self.message_incarnations.insert(
+                        message,
+                        self.incarnations[&self.answers[&active.input_id].node],
+                    );
                     self.history
                         .insert(message, vec![(self.rows + 1, "attempted".into())]);
                 }
@@ -428,7 +640,23 @@ impl Projection {
                 let outcome: String = row.get("outcome")?;
                 let reason: Option<String> = row.get("reason")?;
                 let refused = if let Desire::Commit { slot, entry } = row.desire()? {
-                    agreement_refusal(&self.chosen, node, slot, &entry)
+                    if schema == 2 {
+                        let (classification, refused) = classify_claim(
+                            &self.chosen,
+                            &self.claim_incarnations,
+                            node,
+                            self.incarnations[&node],
+                            slot,
+                            &entry,
+                        );
+                        require(
+                            row.get::<String>("classification")? == classification,
+                            "claim classification contradicts incarnation history",
+                        )?;
+                        refused
+                    } else {
+                        agreement_refusal(&self.chosen, node, slot, &entry)
+                    }
                 } else {
                     None
                 };
@@ -449,6 +677,10 @@ impl Projection {
                         }
                         Desire::Commit { slot, entry } => {
                             self.chosen.get_mut(&node).unwrap().insert(slot, entry);
+                            self.claim_incarnations
+                                .get_mut(&node)
+                                .unwrap()
+                                .insert(slot, self.incarnations[&node]);
                         }
                         Desire::Send { .. } => {
                             let envelope = row.send_envelope()?;
@@ -598,6 +830,7 @@ impl Projection {
                             && self.clients.is_empty()
                             && self.arrived.is_empty()
                             && self.step.is_none()
+                            && !cut_due
                             && self.no_progress_due.is_none(),
                         "ordinary finalization during unfinished local work",
                     )?;
@@ -612,6 +845,28 @@ impl Projection {
             _ => return Err("unhandled event variant".into()),
         }
         Ok(())
+    }
+    fn armed_answer(&self) -> Option<(CrashArm, &Answer)> {
+        let arm = self.crash_arm?;
+        let answer = self.answers.get(&arm.input_id)?;
+        (answer.closed && answer.node == arm.node && answer.incarnation == arm.incarnation)
+            .then_some((arm, answer))
+    }
+    fn cut_due(&self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        let Some((arm, answer)) = self.armed_answer() else {
+            return false;
+        };
+        match &self.active {
+            Some(active) => {
+                active.input_id == arm.input_id
+                    && active.attempt.is_none()
+                    && active.next == arm.completed_results
+            }
+            None => arm.completed_results == answer.desires.len(),
+        }
     }
     fn finish_step(&mut self) {
         if self.finalized
@@ -645,6 +900,13 @@ impl Projection {
             }
         }
     }
+    fn empty_lifecycle_context(&self, row: &Event) -> Result<()> {
+        require(
+            row.get::<Option<InputId>>("input_id")?.is_none()
+                && row.get::<Vec<DesireId>>("abandoned_desires")?.is_empty(),
+            "between-turn lifecycle operation claims an active answer",
+        )
+    }
     fn allocate_input(&mut self, id: InputId) -> Result<()> {
         require(id.0 == self.next_input, "input identity is not consecutive")?;
         self.next_input += 1;
@@ -674,6 +936,12 @@ impl Projection {
             .desires
             .get(active.next)
             .ok_or("effect beyond returned batch")?;
+        if self.header.as_ref().unwrap().schema == 2 {
+            require(
+                row.get::<Incarnation>("incarnation")? == answer.incarnation,
+                "effect incarnation differs from its answer",
+            )?;
+        }
         require(
             row.get::<NodeId>("node")? == answer.node
                 && row.get::<InputId>("parent_input_id")? == answer.input_id
@@ -742,9 +1010,10 @@ impl Projection {
             due_ticks: self
                 .step
                 .as_ref()
-                .map(|s| s.ticks.iter().copied().collect())
+                .map(|s| s.ticks.iter().map(|(node, _)| *node).collect())
                 .unwrap_or_default(),
             no_progress_due: self.no_progress_due,
+            crash_arm: self.crash_arm,
         }
     }
     pub fn tail(&self) -> &'static str {
@@ -776,7 +1045,19 @@ impl Projection {
         }
     }
     pub fn summary(&self) -> Value {
-        json!({"rows":self.rows,"tick":self.tick,"tail":self.tail(),"persistent":self.persistent,"chosen":self.chosen,"account":self.account(),"effects":self.effects})
+        let mut summary = json!({"rows":self.rows,"tick":self.tick,"tail":self.tail(),"persistent":self.persistent,"chosen":self.chosen,"account":self.account(),"effects":self.effects});
+        if self
+            .header
+            .as_ref()
+            .is_some_and(|header| header.schema == 2)
+        {
+            summary["incarnations"] = json!(self.incarnations);
+            summary["lifetimes"] = json!(self.lifetimes);
+            summary["message_incarnations"] = json!(self.message_incarnations);
+            summary["claim_incarnations"] = json!(self.claim_incarnations);
+            summary["abandoned"] = json!(self.abandoned);
+        }
+        summary
     }
 }
 fn require(test: bool, message: &str) -> Result<()> {
@@ -811,4 +1092,30 @@ pub fn agreement_refusal(
         return Some("split_brain".into());
     }
     None
+}
+
+pub fn classify_claim(
+    chosen: &BTreeMap<NodeId, BTreeMap<Slot, Value>>,
+    incarnations: &BTreeMap<NodeId, BTreeMap<Slot, Incarnation>>,
+    node: NodeId,
+    incarnation: Incarnation,
+    slot: Slot,
+    entry: &Value,
+) -> (&'static str, Option<String>) {
+    if let Some(previous) = chosen.get(&node).and_then(|log| log.get(&slot)) {
+        if previous != entry {
+            return ("conflict", Some("self_split_brain".into()));
+        }
+        if incarnations.get(&node).and_then(|log| log.get(&slot)) == Some(&incarnation) {
+            return ("duplicate", Some("duplicate_commit".into()));
+        }
+        return ("relearning", None);
+    }
+    if chosen
+        .iter()
+        .any(|(other, log)| *other != node && log.get(&slot).is_some_and(|v| v != entry))
+    {
+        return ("conflict", Some("split_brain".into()));
+    }
+    ("first_claim", None)
 }

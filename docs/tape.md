@@ -1,4 +1,4 @@
-# Complete simulator tape — level 003
+# Complete simulator tape — Replacement Without Borrowed Memory
 
 The simulator writes and flushes each complete JSONL row before projecting its
 world effect into memory. The file is authoritative; retained rows, per-node
@@ -40,9 +40,10 @@ cargo run --locked -- replay target/raft.jsonl
 cargo run --locked -- vote target/raft.jsonl
 ```
 
-`quorum raft`, `quorum ping-pong`, `quorum calm`, `quorum duel-inclusion`, and
-`quorum duel-exclusion` also stream directly to stdout. `capture` writes its
-tape path and prints the final projection summary on stdout.
+`quorum scenarios` lists native capture names, including the replacement cuts,
+paired histories, re-learning stories and bounded sweep baselines. Each name
+also streams directly to stdout. `capture` writes its tape path and prints
+the final projection summary on stdout.
 `inspect`, `prefixes`, `replay`, `vote`, and `paxos-account` consume the file
 without modifying it. Usage and file I/O errors fail on stderr. The independent
 account instead returns protocol findings and world-reader errors inside its
@@ -50,19 +51,21 @@ report, with exit status zero. Reports hash original bytes and cite one-based
 JSONL lines; the row sequence itself is zero-based.
 The CLI's `capture` output path is explicitly overwritten if it exists.
 
-Run `bash scripts/check-slice2.sh` for the reproducible evidence set under
-`target/slice2-evidence/`. In a restricted environment, Cargo's cache can be
-placed in writable storage, for example:
+The current reproducible evidence command takes the independently sealed
+compatibility oracle, not a freshly generated answer key:
 
 ```sh
-CARGO_HOME=/private/tmp/quorum-slice2-cargo bash scripts/check-slice2.sh
+CARGO_HOME=/private/tmp/quorum-slice2-cargo \
+  bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY_ORACLE"
 ```
 
-The script replaces its generated evidence directory on each run, writes its
-validation transcript and source manifest there, and captures both scenarios twice, compares their bytes, interprets all
-row-boundary prefixes, replays both, checks Raft votes, and runs representative
-`jq` queries. Generated artifacts are local, ignored build output; they are not
-published.
+It replaces only `target/replacement-evidence/`, retains a full transcript,
+source/input manifests and checksums, and runs the native recovery evidence
+and exact historical comparisons. An optional second argument supplies the
+external probe bundle. Missing probes are **incomplete**, not a passing
+adversarial review. Earlier `check-slice2`, `check-calm`, `check-paxos-account`
+and `check-duel` scripts describe their accepted historical revisions; they
+are not the replacement-contract evidence entry point.
 
 ## Multi-Paxos Calm
 
@@ -71,21 +74,21 @@ cargo run --locked -- capture calm target/calm.jsonl
 cargo run --locked -- inspect target/calm.jsonl
 cargo run --locked -- replay target/calm.jsonl
 cargo run --locked -- prefixes target/calm.jsonl
-CARGO_HOME=/private/tmp/quorum-slice2-cargo bash scripts/check-calm.sh
 ```
 
 Calm uses nodes 0, 1 and 2 as acceptors, learners and eligible proposers, with
 only node 0 active. Node configuration records those role memberships,
-`active_proposer`, `from_slot: 0`, `initial_round: 1`, and
-`initial_state: "empty"`. Quorum is derived from the acceptor set. The header
+`active_proposer`, `from_slot: 0`, `initial_round: 1`,
+`initial_state: "empty"` and the required
+`contract: "replacement-without-borrowed-memory/1"`. Quorum is derived from the acceptor set. The header
 and node acceptor sets come from the same scenario membership. A null active
 proposer disables campaigning in receiver fixtures; it does not make an
 otherwise configured proposer ineligible to send owned protocol messages.
 
 The seed is 42, latency is 1 with no jitter, ticks occur every step, and the
 no-progress threshold is 200. Three tick-zero client commands queue alpha,
-beta and gamma. The first Tick starts one fixed-suffix Prepare campaign,
-including self through the network. The first distinct Promise quorum
+beta and gamma. The first Tick durably reserves `(1,0)` before starting one
+fixed-suffix Prepare campaign, including self through the network. The first distinct Promise quorum
 freezes adoption at tick 3 and issues the three Accept broadcasts without
 another Prepare. Fulfilled acceptance quorums exist at tick 4; proposer
 knowledge and claims follow at tick 5, and other learners claim at tick 6.
@@ -103,12 +106,10 @@ learning paths, including self-Chosen and the same value under a later ballot.
 Commit carries the JSON value alone, including null. Claims may be sparse;
 they are not in-order application. Nack never triggers retry or abandonment.
 
-The evidence script replaces `target/calm-evidence/` and invokes
-`scripts/check-slice2.sh`, which also replaces its own generated directory.
-It runs formatting checks, all tests, clippy and build; retains the existing
-Raft/Ping-Pong evidence; compares a fresh `capture calm` with a fresh direct
-`calm` execution; then checks public replay, projection and every complete-row
-prefix. Its outputs include:
+The sealed historical Calm evidence contains the following artifacts.
+Current replacement evidence regenerates native captures under schema 2 and
+compares their bodies with those immutable bytes using only the exact
+commissioned projection:
 
 - `calm.a.jsonl` and `calm.b.jsonl`: byte-identical complete captures.
 - `calm.replay.json` and `calm.prefixes.json`: public validation reports.
@@ -142,24 +143,25 @@ Neither those observations nor strict replay substitutes for the independent
 cargo run --locked -- capture duel-inclusion target/duel-inclusion.jsonl
 cargo run --locked -- capture duel-exclusion target/duel-exclusion.jsonl
 cargo run --locked -- paxos-account target/duel-inclusion.jsonl --json
-bash scripts/check-duel.sh \
-  "$RETAINED_EVIDENCE" \
-  "$RETAINED_EVIDENCE/../duel-commission-e5a1518f.md"
 ```
 
-The validation command requires the retained Multi-Paxos evidence root and the
-exact commissioned Duel level file. The immutable second input is retained at
+The replacement evidence command consumes the sealed accepted-base corpus.
+The earlier Duel commission remains immutable historical provenance at
 Athenaeum-relative path `projects/quorum/stacks/duel-commission-e5a1518f.md`,
-SHA-256 `e5a1518ff5f24b01dabe46520cf326256a75c0aeaafd6a38212a34e54f6d78fa`;
-the adjacent `.sha256` sidecar verifies its bytes. It writes new artifacts under
-`target/duel-evidence/`; it never refreshes the retained answer-key inputs.
+SHA-256 `e5a1518ff5f24b01dabe46520cf326256a75c0aeaafd6a38212a34e54f6d78fa`.
+No retained input or answer key is refreshed.
 
-Duel uses the unchanged inhabitants at nodes 0, 1 and 2, all acceptors and
+Duel uses native inhabitants at nodes 0, 1 and 2, all acceptors and
 learners, with eligible proposers 0 and 1. Node 0 campaigns at `(1,0)` and
 node 1 at `(2,1)`; node 2 is inactive. Spawn order is 0, 1, 2, followed by
 tick-zero clients x to node 0 and y to node 1. Both campaigns begin on their
-first Tick. Latency is 1 through 4, ticks occur every step, initial states are
-empty, and the no-progress threshold is 200. No faults or retries are injected.
+first Tick, each after its fulfilled reservation Save. Latency is 1 through 4,
+ticks occur every step, initial states are empty, and the no-progress threshold
+is 200. No faults or retries are injected.
+
+The line numbers below identify the sealed historical tapes, not the new
+schema-2 captures. Current tests derive causal boundaries from their rows;
+the compatibility comparison verifies the exact projected historical body.
 
 | Scenario | Seed | Allocation / first admission | Observed choices |
 | --- | --- | --- | --- |
@@ -192,30 +194,118 @@ account. The fixed workload's five-hop bound at maximum delay 4 explains that
 finite horizon; it is not a liveness theorem.
 
 `tests/duel.rs` also declares an evidence-only wrong-answer wrapper. It replaces
-B's inclusion answer `[x@0,y@1]` with `[y@0]` and retains only the prefix through
-the first y certificate at line 221. FIFO/drain at 169 and adoption at
-170/172/174 fail, while fresh count is one allowance spent once, gate and
-authority remain established, and the ordinary certificate is not hidden.
+B's inclusion answer `[x@0,y@1]` with `[y@0]` and retains the prefix through
+the first y certificate. FIFO/drain fail at allocation and adoption fails at
+each Accept admission, while fresh count is one allowance spent once, gate
+and authority remain established, and the ordinary certificate is not hidden.
 There is no fabricated conflict or adopted ancestry. This wrapper is neither
-a production scenario nor a strict-replay claim for the unchanged inhabitant.
+a production scenario nor a strict-replay claim for the honest inhabitant.
 
-The evidence command preserves the existing Raft, Ping/Pong, Calm and account
-checks, captures each honest run twice, compares bytes, runs strict replay and
-every complete-row prefix, and emits JSON/human accounts for both full tapes,
-all four decisive cuts and the declared control. Rows 2 onward must match the
-retained body hashes; only the header's scenario and implementation identity
-change. Generated manifests record source/input identities, current revision,
-representative judgments and the complete validation transcript; checksums
-cover the generated artifacts.
+The replacement command captures both honest runs twice and retains inspect,
+strict replay, every-prefix and independent account reports. Exact body
+compatibility removes only verified first-incarnation metadata, first-claim
+classification and the complete first-Tick reservation triples; it adjusts
+only affected close counts and sequence/desire references. Headers and build
+identities are verified separately. No answer or payload normalization is
+allowed.
 
-The account retains interpretation `d8886526`; validation uses the exact
-retained `account-interpretation-d8886526.md` and promoted `account-review/`
-and `account-audit/` roots. Its accepted implementation base `97c7ad0` is
-historical provenance, recorded separately from the current validated revision.
-The Duel commission has its own pinned level identity. No account semantics
-or provenance in the account report are retargeted.
+All 218 frozen old-contract account cases and seven Duel cases are examined
+again from their original bytes. Complete JSON and human reports remain
+byte-identical, including the historical `multi-paxos-account/1` identity and
+`d8886526` interpretation. The four accepted judgment hashes remain pinned.
+New-contract reports declare `multi-paxos-account/2` and
+`replacement-without-borrowed-memory/1`.
 
-## Schema 1
+### External probe bundle
+
+The optional directory contains `probes.json`, exact probe sources and the
+Quorum/buddy independent rerun receipts. The manifest's `implementation`
+must equal the fixed candidate's captured build identity. Its `probes` array
+contains exactly one `raft` and one `multi-paxos` entry. Each entry names:
+
+- `protocol`, the pre-execution `prediction` and `causal_account`;
+- `sources`, a relative-path-to-SHA-256 map, and the executable `argv`;
+- `independent_receipt` and `independent_receipt_sha256`.
+
+Each receipt binds the same implementation, source map and prediction,
+`matches_prediction: true`, `returncode: 0`, and the independent run's
+`stdout_sha256`. The command copies the exact sources and receipt, executes
+the probe in its retained directory, and requires byte-identical stdout.
+It supplies `QUORUM_REPO`, `QUORUM_BINARY` and `QUORUM_EVIDENCE_DIR`; Cargo's
+cache remains an ordinary build dependency, not protocol input. Both outputs
+and exit status are retained. Receipt reproduction is evidence, not acceptance;
+Quorum and buddies still judge the result.
+
+## Schema 2: replacement without borrowed memory
+
+The world owns process lifetimes; `Node` exposes only `receive`. Construction
+and recovery use an effect-free factory over fixed `NodeSpec` configuration
+and the complete ordered local stream of **fulfilled** Save payloads. Neither
+the tape, clocks, queues, chosen maps, predecessor object nor another node's
+records are constructor inputs. Crash drops the old object. Recovery never
+reuses it.
+
+Incarnation starts at zero and appears only in world testimony, never in
+`Input` or the protocol envelope delivered to an inhabitant. Dispatch,
+desire, close, attempt and result carry `incarnation`. Send attempt/result and
+message arrival/dispatch/drop retain `from_incarnation`; arrival and dispatch
+also identify `to_incarnation`. An admitted old envelope may cross replacement
+without changing its message identity, payload or original Send ancestry.
+
+Spawn carries `node`, `incarnation: 0`, `input_id: null` and
+`abandoned_desires: []`. Crash carries the ended incarnation, the interrupted
+closed `input_id` or null, its exact unattempted `abandoned_desires`, and
+nullable `cut`. Recovery carries `model: "reconstructed"`, predecessor and
+resulting incarnation, `outcome`, nullable `reason`, `save_count` and
+`save_prefix_sha256` (SHA-256 of the ordered Value-array serialization), with
+null input and no abandoned desires. Failure stays down and consumes no
+incarnation.
+
+`arm_crash/completed_effects` records one future `(node, incarnation, input_id,
+completed_results)` boundary. The whole answer closes before any effect.
+K=0 crashes before its first attempt; K>0 crashes immediately after the Kth
+result. The unattempted suffix is abandoned, not replayed by a successor.
+An empty or fully drained answer has a between-turn crash. Refusal wins over
+the planned cut; an unconsumed arm remains in the terminal account. An open
+attempt or unknown outcome cannot be settled by inventing a crash.
+
+A mid-step cut retires only the dead incarnation's frozen Tick. Remaining
+ready messages and other nodes' owed ticks still run; recovery is between
+completed steps. Commit results distinguish `first_claim`, `relearning`,
+same-incarnation `duplicate`, and different-value `conflict`. Re-learning
+preserves historical choices and does not advance distinct-slot progress.
+
+Raft reconstructs only term, vote and surviving log prefix, then resets role,
+timers, leader/candidate state, replication state and volatile commit/apply
+cursors. A higher saved term clears the prior vote even before a later clear
+or vote Save. Log truncation and append records remain separate boundaries.
+Literal transitions and the independent vote predicate judge these rules;
+noninterference and replay do not certify the fold.
+
+Multi-Paxos requires its explicit new contract declaration. Its first Tick
+in each incarnation emits `campaign_reserved` with an owned ballot before
+any Prepare. Client-only traffic never activates it. A fulfilled reservation
+is burned even if no Prepare escaped; the successor chooses above its local
+reservation maximum, independently of remote promises. An unreserved initial
+maximum round is usable, but a fulfilled local maximum makes active-proposer
+reconstruction fail entirely, including acceptor/learner service.
+
+Promise watermarks and per-slot acceptances survive. Campaigns, reports,
+adoption, client allowances/FIFO, issued proposals/replies, allocation cursor
+and learned guards do not. The independent account uses the incarnation at
+each evidence boundary, keeps original historical certificates and send
+testimony, and rejects predecessor-only receipts or client premises. Delayed
+old Chosen can teach a successor through its original sender's evidence;
+old Accepted testimony cannot establish conformance for a successor that
+never issued its proposal.
+
+## Historical schema 1
+
+This grammar remains readable for retained inputs. Its `retained_state`
+recovery is historical testimony, not honest reconstruction or a supported
+native strict-replay recovery path. World grammar and inhabitant contract
+identity are separate: a legacy Paxos declaration does not acquire replacement
+semantics merely by using schema 2.
 
 Every row has `seq`, `when`, `who`, `what`, and `why`. `when` is a logical tick.
 `who` is `bench` for world facts or `node:N` for a dispatch/returned answer.
@@ -310,9 +400,11 @@ node learning an existing slot does not reset progress. Lifecycle rows must
 change state: an already crashed node cannot crash again, and a live node cannot
 resume.
 
-Replay constructs inhabitants from recorded configuration and feeds recorded
-inputs in order. It compares the complete returned answer at each close, before
-folding any effects of that answer. Its world uses recorded latency choices;
+Replay constructs each incarnation from fixed recorded configuration and the
+fulfilled local prefix available **at that recovery row**, not final disk or
+only records since the last recovery. It checks construction success/failure
+and compares each complete returned answer at close, before folding its
+effects. Its world uses recorded latency choices;
 it does not construct an RNG, call `Simulator::step`, resend messages, or write
 live storage. A changed third desire is found before the first two effects.
 The report counts `uncertified_answers` explicitly. Open answers remain uncertified.
@@ -371,19 +463,21 @@ format or a distributed merger.
 ```sh
 cargo run --locked -- paxos-account target/calm.jsonl
 cargo run --locked -- paxos-account target/calm.jsonl --json
-bash scripts/check-paxos-account.sh retained-evidence/ 003_multi_paxos.md
 ```
 
 `quorum::paxos_account::examine(&[u8]) -> serde_json::Value` and
 `human(&Value) -> String` expose the same report as the CLI. The account shares
 world validation and identity vocabulary, not Multi-Paxos Config/message/record
-parsers, inhabitant state, or replay decisions. Its fixed interpretation is
-`003_multi_paxos.md`, SHA-256
+parsers, inhabitant state, or replay decisions. Historical no-recovery
+declarations retain the pinned interpretation
 `d8886526fbaa53326c66a9b282a78f7b71de63d4f877bea3de65ebefaf0866d3`.
+The explicit replacement declaration selects the new independent lifetime and
+reservation rules. Missing reservation evidence never silently selects old
+rules; honest replacement under an old contract is unsupported.
 It is a bounded account of observed evidence, not a proof of an implementation's
 general correctness or future progress.
 
-### Report schema 1
+### Historical report schema 1
 
 The top-level keys are `schema_version`, `account_version`, `interpretation`,
 `source_sha256`, `world`, `coverage`, `interpretation_findings`, `choices`,

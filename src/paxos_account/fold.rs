@@ -177,9 +177,9 @@ fn judge(
         mut gaps,
         reason,
     } = judgment;
-    let covered = e.config(node).is_some();
+    let covered = e.config_at(node, line).is_some();
     if !covered && e.claimed.contains(&node) {
-        gaps.push(format!("config:{}", node.0));
+        gaps.extend(e.contract_gaps(node, line));
     }
     let verdict = match (covered, condition) {
         (true, Some(true)) => "established",
@@ -232,7 +232,8 @@ pub(super) fn configuration(e: &Evidence) -> Vec<Value> {
             let equal = config.acceptors == other_config.acceptors
                 && config.learners == other_config.learners
                 && config.proposers == other_config.proposers
-                && config.from_slot == other_config.from_slot;
+                && config.from_slot == other_config.from_slot
+                && config.contract == other_config.contract;
             out.push(proposition("config_agreement", "configuration", json!({"node":node,"other":other}), 1, if equal {"established"} else {"violated"}, Citations { support: vec![1], counterevidence: if equal {vec![]} else {vec![1]}, gaps: vec![] }, "Role sets and suffix agree as sets. active_proposer and initial_round are per-node settings, not cluster-equality predicates."));
         }
     }
@@ -598,6 +599,7 @@ pub(super) fn acceptors(e: &Evidence) -> (Vec<Value>, Vec<Value>) {
                         );
                     }
                 }
+                Ok(Record::CampaignReserved { .. }) => {}
             }
         }
         if row.what == "attempt" && row.why == "send" {

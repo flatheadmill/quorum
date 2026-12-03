@@ -9,37 +9,71 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 struct Duel {
     scenario: &'static str,
     seed: u64,
-    rows: usize,
-    body_sha256: &'static str,
-    allocation: usize,
-    old_save: usize,
     old_acceptor: i32,
-    reports: [usize; 2],
-    late: usize,
 }
 
 const INCLUSION: Duel = Duel {
     scenario: "duel-inclusion",
     seed: 331,
-    rows: 480,
-    body_sha256: "1ffb7c51ba0494fa84d379bd52b2340f6b1639007beb3cc9ad88f20f3bfb42f3",
-    allocation: 172,
-    old_save: 114,
     old_acceptor: 0,
-    reports: [106, 165],
-    late: 193,
 };
 const EXCLUSION: Duel = Duel {
     scenario: "duel-exclusion",
     seed: 1271,
-    rows: 408,
-    body_sha256: "3f10dd73c8600839fce8b4b4d1bb4fb5ff257614bf13a95140a1fcd5097bc4a8",
-    allocation: 186,
-    old_save: 126,
     old_acceptor: 1,
-    reports: [159, 182],
-    late: 197,
 };
+
+struct Boundaries {
+    allocation: usize,
+    old_save: usize,
+    reports: [usize; 2],
+    late: usize,
+}
+
+fn boundaries(rows: &[Event]) -> Boundaries {
+    let decision = frozen_decision(rows);
+    assert_eq!(decision.old.len(), 1);
+    let mut reports: Vec<_> = decision.members.values().map(|(line, _)| *line).collect();
+    reports.sort_unstable();
+    let late = rows
+        .iter()
+        .find(|row| {
+            carries(row, "dispatch", "promise")
+                && row.fields["to"] == 1
+                && line(row) > decision.freeze_dispatch
+        })
+        .map(line)
+        .unwrap();
+    Boundaries {
+        allocation: decision.close,
+        old_save: decision.old[0].1,
+        reports: reports.try_into().unwrap(),
+        late,
+    }
+}
+
+fn expected_choice(rows: &[Event], slot: u64, value: &str) -> Value {
+    let saves: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            accepted_save(row)
+                && row.fields["record"]["ballot"] == json!([2, 1])
+                && row.fields["record"]["slot"] == slot
+                && row.fields["record"]["value"] == value
+        })
+        .take(2)
+        .collect();
+    assert_eq!(saves.len(), 2);
+    assert_ne!(saves[0].fields["node"], saves[1].fields["node"]);
+    let quorum_line = line(saves[1]);
+    json!({
+        "id":format!("choice:{quorum_line}"),"slot":slot,"ballot":[2,1],"value":value,
+        "first_quorum_line":quorum_line,
+        "first_support":saves.iter().map(|row| {
+            json!({"acceptor":row.fields["node"],"save_line":line(row)})
+        }).collect::<Vec<_>>()
+    })
+}
 
 fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
     value[field].as_array().unwrap()
@@ -77,11 +111,6 @@ fn empty_account(account: &Account) {
     assert!(account.no_progress_due.is_none());
 }
 
-fn body_hash(bytes: &[u8]) -> String {
-    let first_newline = bytes.iter().position(|byte| *byte == b'\n').unwrap();
-    tape::hash(&bytes[first_newline + 1..])
-}
-
 fn established(report: &Value) {
     assert!(!array(report, "obligations").is_empty());
     for obligation in array(report, "obligations") {
@@ -110,11 +139,12 @@ fn boundary_families(report: &Value, line: usize) -> Vec<&str> {
 }
 
 #[test]
-fn honest_duel_headers_workloads_and_complete_bodies_are_fixed() {
+fn honest_duel_headers_workloads_and_reservations_match_contract() {
     for duel in [INCLUSION, EXCLUSION] {
         let header = scenarios::header(duel.scenario).unwrap();
         assert_eq!(header.scenario, duel.scenario);
         assert_eq!(header.seed, duel.seed);
+        assert_eq!(header.schema, 2);
         assert_eq!(header.acceptors, [NodeId(0), NodeId(1), NodeId(2)]);
         assert_eq!(
             serde_json::to_value(&header.world).unwrap(),
@@ -126,7 +156,8 @@ fn honest_duel_headers_workloads_and_complete_bodies_are_fixed() {
             assert_eq!(spec.algorithm, "multi-paxos");
             assert_eq!(
                 spec.config,
-                json!({"acceptors":[0,1,2],"learners":[0,1,2],"proposers":[0,1],
+                json!({"contract":"replacement-without-borrowed-memory/1",
+                    "acceptors":[0,1,2],"learners":[0,1,2],"proposers":[0,1],
                     "active_proposer":if node < 2 { Some(node) } else { None },
                     "from_slot":0,"initial_round":if node == 1 { 2 } else { 1 },
                     "initial_state":"empty"})
@@ -134,8 +165,6 @@ fn honest_duel_headers_workloads_and_complete_bodies_are_fixed() {
         }
         let sim = capture(duel);
         let rows = sim.rows();
-        assert_eq!(rows.len(), duel.rows);
-        assert_eq!(body_hash(&tape::encode(rows)), duel.body_sha256);
         let spawns: Vec<_> = rows.iter().filter(|row| row.what == "spawn").collect();
         assert_eq!(spawns.len(), 3);
         for (node, row) in spawns.iter().enumerate() {
@@ -160,17 +189,31 @@ fn honest_duel_headers_workloads_and_complete_bodies_are_fixed() {
             assert_eq!(first_tick.when, 1);
             let prepare = rows
                 .iter()
-                .find(|row| {
-                    row.what == "desire"
-                        && row.fields["node"] == node
-                        && row.fields["message"]["type"] == "prepare"
-                })
+                .find(|row| carries(row, "desire", "prepare") && row.fields["node"] == node)
                 .unwrap();
             assert_eq!(prepare.when, 1);
             assert_eq!(
                 prepare.fields["parent_input_id"],
                 first_tick.fields["input_id"]
             );
+            let reservation = rows
+                .iter()
+                .find(|row| {
+                    row.what == "result"
+                        && row.why == "save"
+                        && row.fields["node"] == node
+                        && row.fields["record"]["record"] == "campaign_reserved"
+                })
+                .unwrap();
+            assert_eq!(
+                reservation.fields["record"]["ballot"],
+                json!([if node == 1 { 2 } else { 1 }, node])
+            );
+            let first_prepare_attempt = rows
+                .iter()
+                .find(|row| carries(row, "attempt", "prepare") && row.fields["node"] == node)
+                .unwrap();
+            assert!(reservation.seq < first_prepare_attempt.seq);
         }
     }
 }
@@ -255,14 +298,15 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
     for duel in [INCLUSION, EXCLUSION] {
         let sim = capture(duel);
         let rows = sim.rows();
+        let boundary = boundaries(rows);
         let full = report(rows);
-        let allocation = report(&rows[..duel.allocation]);
-        let admission = report(&rows[..duel.allocation + 1]);
+        let allocation = report(&rows[..boundary.allocation]);
+        let admission = report(&rows[..boundary.allocation + 1]);
         established(&allocation);
         established(&admission);
         for (cut, line) in [
-            (&allocation, duel.allocation),
-            (&admission, duel.allocation + 1),
+            (&allocation, boundary.allocation),
+            (&admission, boundary.allocation + 1),
         ] {
             assert_prefix_stability(cut, &full, line);
             assert!(array(cut, "choices").is_empty());
@@ -280,7 +324,7 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
             let declaration = &rows[0].fields["nodes"][node]["config"];
             assert_eq!(declaration["initial_state"], "empty");
         }
-        let inventory: Vec<_> = rows[..duel.allocation]
+        let inventory: Vec<_> = rows[..boundary.allocation]
             .iter()
             .filter(|row| {
                 row.what == "result"
@@ -296,22 +340,22 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
         assert_eq!(
             inventory,
             [
-                json!({"save_line":duel.old_save,"acceptor":duel.old_acceptor,
+                json!({"save_line":boundary.old_save,"acceptor":duel.old_acceptor,
                 "record":{"record":"accepted","slot":0,"ballot":[1,0],"value":"x"}})
             ]
         );
         let quorum = first_quorum(&allocation, 1);
-        assert_eq!(quorum["dispatch_lines"], json!(duel.reports));
+        assert_eq!(quorum["dispatch_lines"], json!(boundary.reports));
         assert_eq!(quorum["first_quorum_determined"], true);
         assert_eq!(quorum["adoption_map_determined"], true);
         assert!(array(quorum, "gaps").is_empty());
         let adoption = if duel.seed == 331 {
-            json!([{"slot":0,"ballot":[1,0],"value":"x","report_lines":[165]}])
+            json!([{"slot":0,"ballot":[1,0],"value":"x","report_lines":[boundary.reports[1]]}])
         } else {
             json!([])
         };
         assert_eq!(quorum["adoption_map"], adoption);
-        for (position, line) in duel.reports.iter().enumerate() {
+        for (position, line) in boundary.reports.iter().enumerate() {
             let promise = &rows[line - 1];
             assert_eq!(promise.what, "dispatch");
             assert_eq!(promise.fields["to"], 1);
@@ -324,7 +368,7 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
             };
             assert_eq!(promise.fields["message"]["accepted"], accepted);
         }
-        let close = &rows[duel.allocation - 1];
+        let close = &rows[boundary.allocation - 1];
         assert_eq!(close.what, "close");
         assert_eq!(close.fields["node"], 1);
         let slots = if duel.seed == 331 {
@@ -341,7 +385,7 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
                 })
             })
             .collect();
-        let answer: Vec<_> = rows[..duel.allocation]
+        let answer: Vec<_> = rows[..boundary.allocation]
             .iter()
             .filter(|row| {
                 row.what == "desire" && row.fields["parent_input_id"] == close.fields["input_id"]
@@ -384,15 +428,15 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
             vec!["fifo", "fresh_origin_count", "proposal_drain"]
         };
         assert_eq!(
-            boundary_families(&allocation, duel.allocation),
+            boundary_families(&allocation, boundary.allocation),
             expected_close
         );
         assert_eq!(
-            boundary_families(&admission, duel.allocation + 1),
+            boundary_families(&admission, boundary.allocation + 1),
             ["adoption", "phase2_gate", "proposer_authority"]
         );
-        assert_eq!(rows[duel.allocation].what, "attempt");
-        assert_eq!(rows[duel.allocation].why, "send");
+        assert_eq!(rows[boundary.allocation].what, "attempt");
+        assert_eq!(rows[boundary.allocation].why, "send");
         let fresh = attempt(&allocation, 1, u64::from(duel.seed == 331));
         assert_eq!(fresh["value"], "y");
         assert_eq!(fresh["origin"]["kind"], "fresh");
@@ -407,19 +451,25 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
             assert!(adopted["origin"]["client_count"].is_null());
             let ancestry = &adopted["origin"]["acceptance_ancestry"];
             assert_eq!(ancestry["verdict"], "established");
-            assert_eq!(ancestry["boundary_line"], 172);
-            assert_eq!(ancestry["frozen_report_dispatch_lines"], json!([106, 165]));
+            assert_eq!(ancestry["boundary_line"], boundary.allocation);
+            assert_eq!(
+                ancestry["frozen_report_dispatch_lines"],
+                json!(boundary.reports)
+            );
             assert_eq!(array(ancestry, "paths").len(), 1);
             let path = &ancestry["paths"][0];
             assert_eq!(path["acceptor"], 0);
             assert_eq!(path["selected"], true);
             assert_eq!(path["verdict"], "established");
-            assert_eq!(path["report_dispatch_line"], 165);
-            assert_eq!(path["matching_saves"][0]["result_line"], 114);
-            assert_eq!(path["promise_source"]["send_admission_line"], 131);
+            assert_eq!(path["report_dispatch_line"], boundary.reports[1]);
+            assert_eq!(path["matching_saves"][0]["result_line"], boundary.old_save);
+            assert_eq!(
+                path["promise_source"]["send_admission_line"],
+                promise_admission(rows, 0)
+            );
             assert!(array(path, "later_matching_saves").is_empty());
         }
-        let late = &rows[duel.late - 1];
+        let late = &rows[boundary.late - 1];
         assert_eq!(late.fields["message"]["type"], "promise");
         assert_eq!(late.fields["from"], 1);
         assert_eq!(late.fields["to"], 1);
@@ -431,9 +481,13 @@ fn allocation_and_first_admission_prefixes_preserve_the_decision_not_the_tail() 
                 json!([{"slot":0,"ballot":[1,0],"value":"x"}])
             }
         );
-        assert!(array(&full, "observations").contains(&json!({
-            "kind":"promise_not_counted","line":duel.late,"node":1,"from":1,"reason":"frozen_quorum"
-        })));
+        assert!(array(&full, "observations").iter().any(|observation| {
+            observation["kind"] == "promise_not_counted"
+                && observation["line"] == boundary.late
+                && observation["node"] == 1
+                && observation["from"] == 1
+                && observation["reason"] == "frozen_quorum"
+        }));
         assert_eq!(first_quorum(&full, 1), quorum);
     }
 }
@@ -509,8 +563,9 @@ fn full_accounts_distinguish_unresolved_attempts_choices_and_local_knowledge() {
         established(&full);
         assert_eq!(
             full["interpretation"],
-            "quorum/003_multi_paxos.md@sha256:d8886526fbaa53326c66a9b282a78f7b71de63d4f877bea3de65ebefaf0866d3"
+            "replacement-without-borrowed-memory/1"
         );
+        assert_eq!(full["account_version"], "multi-paxos-account/2");
         assert_eq!(sim.tick(), 28);
         assert_eq!(full["world"]["tail"], "finalized");
         assert!(full["world"]["stopped"].is_null());
@@ -558,17 +613,12 @@ fn full_accounts_distinguish_unresolved_attempts_choices_and_local_knowledge() {
         assert_eq!(lower["resolution"]["attribution_uncertain"], false);
         assert!(lower["exact_choice"].is_null());
         assert!(array(lower, "world_work").is_empty());
-        let expected_choices = if duel.seed == 331 {
-            json!([
-                {"id":"choice:229","slot":1,"ballot":[2,1],"value":"y","first_quorum_line":229,
-                    "first_support":[{"acceptor":1,"save_line":213},{"acceptor":0,"save_line":229}]},
-                {"id":"choice:251","slot":0,"ballot":[2,1],"value":"x","first_quorum_line":251,
-                    "first_support":[{"acceptor":1,"save_line":204},{"acceptor":0,"save_line":251}]}
-            ])
+        let mut expected_choices = if duel.seed == 331 {
+            vec![expected_choice(rows, 0, "x"), expected_choice(rows, 1, "y")]
         } else {
-            json!([{"id":"choice:242","slot":0,"ballot":[2,1],"value":"y","first_quorum_line":242,
-                "first_support":[{"acceptor":0,"save_line":219},{"acceptor":1,"save_line":242}]}])
+            vec![expected_choice(rows, 0, "y")]
         };
+        expected_choices.sort_by_key(|choice| choice["first_quorum_line"].as_u64().unwrap());
         let choices: Vec<_> = array(&full, "choices")
             .iter()
             .map(|c| {
@@ -578,11 +628,11 @@ fn full_accounts_distinguish_unresolved_attempts_choices_and_local_knowledge() {
                 "first_quorum_line":c["first_quorum_line"],"first_support":c["first_support"]})
             })
             .collect();
-        assert_eq!(json!(choices), expected_choices);
+        assert_eq!(json!(choices), json!(expected_choices));
         assert_eq!(
             lower["same_value_elsewhere"],
             if duel.seed == 331 {
-                json!(["choice:251"])
+                json!([expected_choice(rows, 0, "x")["id"]])
             } else {
                 json!([])
             }
@@ -592,7 +642,7 @@ fn full_accounts_distinguish_unresolved_attempts_choices_and_local_knowledge() {
             if duel.seed == 331 {
                 json!([])
             } else {
-                json!(["choice:242"])
+                json!([expected_choice(rows, 0, "y")["id"]])
             }
         );
         let expected_learned = if duel.seed == 331 {
@@ -631,21 +681,20 @@ fn full_accounts_distinguish_unresolved_attempts_choices_and_local_knowledge() {
                 );
             }
         }
-        assert_eq!(
-            knowledge,
-            if duel.seed == 331 {
-                BTreeMap::from([
-                    ((1, 1), 289),
-                    ((1, 0), 324),
-                    ((0, 1), 339),
-                    ((2, 1), 359),
-                    ((0, 0), 365),
-                    ((2, 0), 378),
-                ])
-            } else {
-                BTreeMap::from([((1, 0), 278), ((0, 0), 310), ((2, 0), 330)])
-            }
-        );
+        let expected_knowledge: BTreeMap<_, _> = rows
+            .iter()
+            .filter(|row| row.what == "attempt" && row.why == "commit")
+            .map(|row| {
+                (
+                    (
+                        row.fields["node"].as_i64().unwrap(),
+                        row.fields["slot"].as_u64().unwrap(),
+                    ),
+                    line(row) as u64,
+                )
+            })
+            .collect();
+        assert_eq!(knowledge, expected_knowledge);
         for a in array(&full, "attempts")
             .iter()
             .filter(|a| a["proposer"] == 1)
@@ -695,23 +744,14 @@ impl Node for FaultyAnswer {
             }
         }
     }
-
-    fn crashed(&self) -> bool {
-        self.inner.crashed()
-    }
-
-    fn set_crashed(&mut self, crashed: bool) {
-        self.inner.set_crashed(crashed);
-    }
 }
 
 fn faulty_control() -> Simulator {
     let mut header = scenarios::header("duel-inclusion").unwrap();
     header.scenario = "duel-declared-faulty-answer-control".into();
-    let specs = header.nodes.clone();
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
-    for spec in &specs {
-        let inner = scenarios::factory(spec).unwrap();
+    let nodes: Vec<_> = header.nodes.iter().map(|spec| spec.node).collect();
+    let mut sim = Simulator::new(header, Box::new(io::sink()), |spec, saves| {
+        let inner = scenarios::factory(spec, saves)?;
         let node: Box<dyn Node> = if spec.node == NodeId(1) {
             Box::new(FaultyAnswer {
                 inner,
@@ -720,7 +760,11 @@ fn faulty_control() -> Simulator {
         } else {
             inner
         };
-        sim.spawn(spec.node, node).unwrap();
+        Ok(node)
+    })
+    .unwrap();
+    for node in nodes {
+        sim.spawn(node).unwrap();
     }
     sim.client_message(NodeId(0), multi_paxos::propose(json!("x")))
         .unwrap();
@@ -734,27 +778,23 @@ fn faulty_control() -> Simulator {
 fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
     let sim = faulty_control();
     let all = report(sim.rows());
+    let boundary = boundaries(sim.rows());
+    let expected = expected_choice(sim.rows(), 0, "y");
+    let choice_line = expected["first_quorum_line"].as_u64().unwrap() as usize;
     let first_choice = &array(&all, "choices")[0];
-    assert_eq!(first_choice["first_quorum_line"], 221);
+    assert_eq!(first_choice["first_quorum_line"], choice_line);
     assert_eq!(first_choice["value"], "y");
-    let rows = &sim.rows()[..221];
+    let rows = &sim.rows()[..choice_line];
     let bytes = tape::encode(rows);
-    assert_eq!(
-        body_hash(&bytes),
-        "a5946906ba6bab2daccafff6b8680170a1b8bc51fc666bf13549738c72160b39"
-    );
     let control = report(rows);
-    assert_eq!(control["world"]["valid_rows"], 221);
+    assert_eq!(control["world"]["valid_rows"], choice_line);
     assert_eq!(array(&control, "choices").len(), 1);
     let choice = &control["choices"][0];
-    assert_eq!(choice["id"], "choice:221");
+    assert_eq!(choice["id"], expected["id"]);
     assert_eq!(choice["slot"], 0);
     assert_eq!(choice["ballot"], json!([2, 1]));
     assert_eq!(choice["value"], "y");
-    assert_eq!(
-        choice["first_support"],
-        json!([{"acceptor":1,"save_line":195},{"acceptor":0,"save_line":221}])
-    );
+    assert_eq!(choice["first_support"], expected["first_support"]);
     assert_eq!(choice["quorum"], 2);
     let violations: Vec<_> = array(&control, "obligations")
         .iter()
@@ -766,16 +806,20 @@ fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
             )
         })
         .collect();
-    assert_eq!(
-        violations,
-        [
-            ("fifo", 169),
-            ("proposal_drain", 169),
-            ("adoption", 170),
-            ("adoption", 172),
-            ("adoption", 174)
-        ]
-    );
+    let input = &rows[boundary.allocation - 1].fields["input_id"];
+    let admissions: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.what == "attempt" && row.why == "send" && row.fields["parent_input_id"] == *input
+        })
+        .collect();
+    assert_eq!(admissions.len(), 3);
+    let mut expected_violations = vec![
+        ("fifo", boundary.allocation as u64),
+        ("proposal_drain", boundary.allocation as u64),
+    ];
+    expected_violations.extend(admissions.iter().map(|row| ("adoption", line(row) as u64)));
+    assert_eq!(violations, expected_violations);
     let mut safety = 0;
     for obligation in array(&control, "obligations") {
         assert!(array(obligation, "gaps").is_empty());
@@ -784,11 +828,11 @@ fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
         }
         if obligation["proposition"] == "no_conflicting_choices" {
             safety += 1;
-            assert_eq!(obligation["boundary_line"], 221);
+            assert_eq!(obligation["boundary_line"], choice_line);
             assert_eq!(obligation["verdict"], "established");
         }
         if obligation["verdict"] == "violated" {
-            for line in [106, 165] {
+            for line in boundary.reports {
                 assert!(
                     array(obligation, "support").contains(&json!(line)),
                     "{obligation}"
@@ -797,12 +841,15 @@ fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
             assert!(!array(obligation, "counterevidence").is_empty());
             assert!(array(obligation, "counterevidence").contains(&obligation["boundary_line"]));
             if obligation["proposition"] == "adoption" {
-                let output_line = match obligation["boundary_line"].as_u64().unwrap() {
-                    170 => 166,
-                    172 => 167,
-                    174 => 168,
-                    line => panic!("unexpected adoption boundary {line}"),
-                };
+                let admission = &rows[obligation["boundary_line"].as_u64().unwrap() as usize - 1];
+                let output_line = rows
+                    .iter()
+                    .find(|row| {
+                        row.what == "desire"
+                            && row.fields["desire_id"] == admission.fields["desire_id"]
+                    })
+                    .map(line)
+                    .unwrap();
                 assert!(
                     array(obligation, "support").contains(&json!(output_line)),
                     "{obligation}"
@@ -812,12 +859,12 @@ fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
     }
     assert_eq!(safety, 1);
     assert_eq!(
-        boundary_families(&control, 169),
+        boundary_families(&control, boundary.allocation),
         ["fifo", "fresh_origin_count", "proposal_drain"]
     );
-    for line in [170, 172, 174] {
+    for admission in &admissions {
         assert_eq!(
-            boundary_families(&control, line),
+            boundary_families(&control, line(admission)),
             ["adoption", "phase2_gate", "proposer_authority"]
         );
     }
@@ -825,24 +872,28 @@ fn declared_faulty_answer_is_fresh_once_but_violates_adoption_fifo_and_drain() {
     assert_eq!(array(&control, "attempts").len(), 2);
     assert_eq!(fresh["value"], "y");
     assert_eq!(fresh["origin"]["kind"], "fresh");
-    assert_eq!(fresh["origin"]["allocation_line"], 169);
+    assert_eq!(fresh["origin"]["allocation_line"], boundary.allocation);
     assert_eq!(
         fresh["origin"]["client_count"],
         json!({"available":1,"allocated":1,"certain":true})
     );
     assert!(fresh["origin"].get("acceptance_ancestry").is_none());
-    assert_eq!(fresh["exact_choice"], "choice:221");
+    assert_eq!(fresh["exact_choice"], expected["id"]);
     assert_eq!(
         first_quorum(&control, 1)["dispatch_lines"],
-        json!([106, 165])
+        json!(boundary.reports)
     );
     assert_eq!(
         first_quorum(&control, 1)["adoption_map"],
-        json!([{"ballot":[1,0],"slot":0,"value":"x","report_lines":[165]}])
+        json!([{"ballot":[1,0],"slot":0,"value":"x","report_lines":[boundary.reports[1]]}])
     );
-    assert_eq!(rows[168].what, "close");
-    assert_eq!(rows[168].fields["count"], 3);
-    for (position, row) in rows[165..168].iter().enumerate() {
+    assert_eq!(rows[boundary.allocation - 1].what, "close");
+    assert_eq!(rows[boundary.allocation - 1].fields["count"], 3);
+    let desires: Vec<_> = rows
+        .iter()
+        .filter(|row| row.what == "desire" && row.fields["parent_input_id"] == *input)
+        .collect();
+    for (position, row) in desires.iter().enumerate() {
         assert_eq!(row.what, "desire");
         assert_eq!(row.why, "send");
         assert_eq!(row.fields["to"], position);

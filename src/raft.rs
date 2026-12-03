@@ -1,14 +1,13 @@
-//! Raft consensus algorithm, being reseated onto the desire contract.
+//! Raft consensus over the effect-desire boundary.
 //!
-//! This is intentionally a porting shell, not a claim that Raft is complete on
-//! the new bench. The point of this level is to name the world components Raft
-//! needs as the old direct-context implementation meets the new seam.
+//! Only fulfilled local records reconstruct durable state. Roles, replication
+//! bookkeeping, application knowledge and election clocks belong to one process.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Context, Input, Node, NodeId, Slot};
+use crate::{Context, Input, Node, NodeId, Result, Slot};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 struct Term(u64);
@@ -71,13 +70,42 @@ enum PersistentRecord<'a> {
     LogTruncate { len: usize },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "record", rename_all = "snake_case", deny_unknown_fields)]
+enum DurableRecord {
+    CurrentTerm {
+        term: Term,
+    },
+    VotedFor {
+        term: Term,
+        voted_for: NodeId,
+    },
+    ClearedVote {
+        term: Term,
+    },
+    LogAppend {
+        term: Term,
+        #[serde(deserialize_with = "required")]
+        entry: Value,
+    },
+    LogTruncate {
+        len: u64,
+    },
+}
+
+// Value normally treats an absent field as null; durable evidence must contain it.
+fn required<'de, D>(deserializer: D) -> std::result::Result<Value, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer)
+}
+
 pub struct RaftNode {
     node_id: NodeId,
     quorum_size: i32,
-    is_crashed: bool,
 
-    // Persistent state (Raft paper Figure 2). The bench records saves, but
-    // honest recovery still needs to rebuild this state from fulfilled records.
+    // Persistent state (Raft paper Figure 2), reconstructed from fulfilled saves.
     current_term: Term,
     voted_for: Option<NodeId>,
     log: Vec<(Term, Value)>,
@@ -106,7 +134,6 @@ impl RaftNode {
         Self {
             node_id,
             quorum_size,
-            is_crashed: false,
 
             current_term: Term(0),
             voted_for: None,
@@ -123,6 +150,79 @@ impl RaftNode {
             ticks_since_leader: 0,
             votes_received: BTreeSet::new(),
         }
+    }
+
+    /// Reconstructs only durable state, without a context or startup effects.
+    pub fn restore(
+        node_id: NodeId,
+        count: i32,
+        election_timeout: u64,
+        records: &[Value],
+    ) -> Result<Self> {
+        if count <= 0 || node_id.0 < 0 || node_id.0 >= count || election_timeout == 0 {
+            return Err("invalid Raft node configuration".into());
+        }
+        let mut node = Self::with_election_timeout(node_id, count, election_timeout);
+        for (index, raw) in records.iter().enumerate() {
+            // Deserialize from the reference: only an appended entry needs ownership.
+            let record = DurableRecord::deserialize(raw)
+                .map_err(|error| format!("invalid Raft durable record {index}: {error}"))?;
+            let invalid = |reason| format!("inconsistent Raft durable record {index}: {reason}");
+            match record {
+                DurableRecord::CurrentTerm { term } => {
+                    if term <= node.current_term {
+                        return Err(invalid("current term must strictly increase"));
+                    }
+                    node.current_term = term;
+                    // A crash may precede the following ClearedVote or VotedFor.
+                    node.voted_for = None;
+                }
+                DurableRecord::VotedFor { term, voted_for } => {
+                    if term != node.current_term {
+                        return Err(invalid("vote is not in the current term"));
+                    }
+                    if voted_for.0 < 0 || voted_for.0 >= count {
+                        return Err(invalid("vote candidate is not a configured member"));
+                    }
+                    if node
+                        .voted_for
+                        .is_some_and(|candidate| candidate != voted_for)
+                    {
+                        return Err(invalid("conflicting votes in the same term"));
+                    }
+                    node.voted_for = Some(voted_for);
+                }
+                DurableRecord::ClearedVote { term } => {
+                    if term != node.current_term {
+                        return Err(invalid("clear is not in the current term"));
+                    }
+                    if node.voted_for.is_some() {
+                        return Err(invalid("same-term clear cannot erase a cast vote"));
+                    }
+                }
+                DurableRecord::LogAppend { term, entry } => {
+                    if term == Term(0) || term > node.current_term {
+                        return Err(invalid(
+                            "log term must be positive and no later than current term",
+                        ));
+                    }
+                    if node.last_log_term().is_some_and(|previous| term < previous) {
+                        return Err(invalid("log terms decrease"));
+                    }
+                    if node.log.len() >= i64::MAX as usize {
+                        return Err(invalid("log exceeds the signed index range"));
+                    }
+                    node.log.push((term, entry));
+                }
+                DurableRecord::LogTruncate { len } => {
+                    if len >= node.log.len() as u64 {
+                        return Err(invalid("truncate must strictly shorten the log"));
+                    }
+                    node.log.truncate(len as usize);
+                }
+            }
+        }
+        Ok(node)
     }
 
     fn peers(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -501,14 +601,6 @@ impl Node for RaftNode {
             }
         }
     }
-
-    fn crashed(&self) -> bool {
-        self.is_crashed
-    }
-
-    fn set_crashed(&mut self, crashed: bool) {
-        self.is_crashed = crashed;
-    }
 }
 
 #[cfg(test)]
@@ -531,12 +623,6 @@ mod tape_diagnostic {
             self.node.receive(ctx, input);
             self.observations.borrow_mut().push(json!({"node":self.node.node_id,"input_id":input.input_id(),"role":format!("{:?}",self.node.role)}));
         }
-        fn crashed(&self) -> bool {
-            self.node.crashed()
-        }
-        fn set_crashed(&mut self, value: bool) {
-            self.node.set_crashed(value);
-        }
     }
     #[test]
     fn reopen_with_one_new_observation_without_changing_protocol_answers() {
@@ -544,11 +630,11 @@ mod tape_diagnostic {
         let bytes = tape::encode(sim.rows());
         let source = Tape::read(&bytes).unwrap();
         let observations = Rc::new(RefCell::new(Vec::new()));
-        let report = replay::replay(&source, Mode::Diagnostic, |spec| {
+        let report = replay::replay(&source, Mode::Diagnostic, |spec, records| {
             let count = spec.config["count"].as_i64().unwrap() as i32;
             let timeout = spec.config["election_timeout"].as_u64().unwrap();
             Ok(Box::new(Observed {
-                node: RaftNode::with_election_timeout(spec.node, count, timeout),
+                node: RaftNode::restore(spec.node, count, timeout, records)?,
                 observations: observations.clone(),
             }))
         })
@@ -582,5 +668,117 @@ mod tape_diagnostic {
         )
         .unwrap();
         assert_eq!(tape::hash(&bytes), source.sha256);
+    }
+}
+
+#[cfg(test)]
+mod reconstruction_controls {
+    use super::*;
+    use crate::{DesireId, Envelope, InputId, MessageId};
+    use serde_json::json;
+
+    fn answer(node: &mut RaftNode, input: Input) -> Value {
+        let mut desires = Vec::new();
+        node.receive(&mut Context::new(node.node_id, &mut desires), &input);
+        serde_json::to_value(desires).unwrap()
+    }
+
+    fn message(payload: Value) -> Input {
+        Input::Message {
+            input_id: InputId(0),
+            envelope: Envelope {
+                message_id: MessageId(0),
+                parent_desire_id: DesireId(0),
+                from: NodeId(1),
+                to: NodeId(0),
+                payload,
+                send_tick: 0,
+                deliver_tick: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn literal_client_probe_rejects_borrowed_leader_role() {
+        let records = [
+            json!({"record":"current_term","term":2}),
+            json!({"record":"voted_for","term":2,"voted_for":0}),
+            json!({"record":"log_append","term":2,"entry":"saved"}),
+        ];
+        let mut honest = RaftNode::restore(NodeId(0), 3, 3, &records).unwrap();
+        assert_eq!(honest.role, Role::Follower);
+        assert_eq!(honest.commit_index, -1);
+        assert_eq!(honest.last_applied, -1);
+        assert!(honest.votes_received.is_empty());
+        assert!(honest.next_index.is_empty());
+        assert!(honest.match_index.is_empty());
+        assert_eq!(honest.ticks_since_leader, 0);
+        assert_eq!(honest.election_timeout, 3);
+        let proposal = Input::Client {
+            input_id: InputId(0),
+            to: NodeId(0),
+            payload: propose(json!("unsaved")),
+        };
+        assert_eq!(answer(&mut honest, proposal.clone()), json!([]));
+        let old_grant = message(json!({
+            "type":"request_vote_response","term":2,"vote_granted":true
+        }));
+        assert_eq!(answer(&mut honest, old_grant), json!([]));
+        assert_eq!(answer(&mut honest, proposal.clone()), json!([]));
+
+        // Deliberately wrong, test-private recovery: carry dead leader knowledge.
+        let mut wrong = RaftNode::restore(NodeId(0), 3, 3, &records).unwrap();
+        wrong.role = Role::Leader;
+        wrong.next_index = (0..3).map(|id| (NodeId(id), 1)).collect();
+        wrong.match_index = BTreeMap::from([(NodeId(0), 0)]);
+        assert_eq!(
+            answer(&mut wrong, proposal),
+            json!([
+                {"kind":"save","record":{"record":"log_append","term":2,"entry":"unsaved"}},
+                {"kind":"send","to":1,"message":{
+                    "type":"append_entries","term":2,"leader_id":0,
+                    "prev_log_index":0,"prev_log_term":2,
+                    "entries":[[2,"unsaved"]],"leader_commit":-1
+                }},
+                {"kind":"send","to":2,"message":{
+                    "type":"append_entries","term":2,"leader_id":0,
+                    "prev_log_index":0,"prev_log_term":2,
+                    "entries":[[2,"unsaved"]],"leader_commit":-1
+                }}
+            ])
+        );
+    }
+
+    #[test]
+    fn literal_heartbeat_rejects_borrowed_commit_and_apply_cursors() {
+        let records = [
+            json!({"record":"current_term","term":2}),
+            json!({"record":"log_append","term":1,"entry":"saved"}),
+        ];
+        let heartbeat = message(json!({
+            "type":"append_entries","term":2,"leader_id":1,
+            "prev_log_index":0,"prev_log_term":1,"entries":[],"leader_commit":0
+        }));
+        let mut honest = RaftNode::restore(NodeId(0), 3, 3, &records).unwrap();
+        assert_eq!(
+            answer(&mut honest, heartbeat.clone()),
+            json!([
+                {"kind":"commit","slot":0,"entry":"saved"},
+                {"kind":"send","to":1,"message":{
+                    "type":"append_entries_response","term":2,"success":true,"match_index":0
+                }}
+            ])
+        );
+
+        // Deliberately wrong, test-private recovery: carry dead application knowledge.
+        let mut wrong = RaftNode::restore(NodeId(0), 3, 3, &records).unwrap();
+        wrong.commit_index = 0;
+        wrong.last_applied = 0;
+        assert_eq!(
+            answer(&mut wrong, heartbeat),
+            json!([{"kind":"send","to":1,"message":{
+                "type":"append_entries_response","term":2,"success":true,"match_index":0
+            }}])
+        );
     }
 }

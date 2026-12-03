@@ -1,7 +1,8 @@
-use crate::projection::{Projection, agreement_refusal};
+use crate::projection::{Projection, agreement_refusal, classify_claim};
 use crate::tape::{self, Event, Header, Recorder};
 use crate::{
-    Context, Desire, DesireId, Envelope, Input, InputId, MessageId, Node, NodeId, Result, Slot,
+    Context, CrashArm, Desire, DesireId, Envelope, Incarnation, Input, InputId, MessageId, Node,
+    NodeFactory, NodeId, Result, Slot,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Serialize;
@@ -14,7 +15,12 @@ use std::{
 pub struct Simulator {
     header: Header,
     recorder: Recorder,
-    nodes: BTreeMap<NodeId, Box<dyn Node>>,
+    nodes: BTreeMap<NodeId, Option<Box<dyn Node>>>,
+    incarnations: BTreeMap<NodeId, Incarnation>,
+    factory: Box<NodeFactory>,
+    message_incarnations: BTreeMap<MessageId, Incarnation>,
+    claim_incarnations: BTreeMap<NodeId, BTreeMap<Slot, Incarnation>>,
+    crash_arm: Option<CrashArm>,
     persistent: BTreeMap<NodeId, Vec<Value>>,
     chosen: BTreeMap<NodeId, BTreeMap<Slot, Value>>,
     pending: Vec<Envelope>,
@@ -28,11 +34,16 @@ pub struct Simulator {
     last_progress: u64,
     chosen_count: usize,
     turn_open: bool,
+    stepping: bool,
     stopped: bool,
     finalized: bool,
 }
 impl Simulator {
-    pub fn new(header: Header, output: Box<dyn Write>) -> Result<Self> {
+    pub fn new(
+        header: Header,
+        output: Box<dyn Write>,
+        factory: impl FnMut(&crate::tape::NodeSpec, &[Value]) -> Result<Box<dyn Node>> + 'static,
+    ) -> Result<Self> {
         let row = Event::new(
             0,
             "bench".into(),
@@ -48,6 +59,11 @@ impl Simulator {
             header,
             recorder,
             nodes: BTreeMap::new(),
+            incarnations: BTreeMap::new(),
+            factory: Box::new(factory),
+            message_incarnations: BTreeMap::new(),
+            claim_incarnations: BTreeMap::new(),
+            crash_arm: None,
             persistent: BTreeMap::new(),
             chosen: BTreeMap::new(),
             pending: Vec::new(),
@@ -61,6 +77,7 @@ impl Simulator {
             last_progress: 0,
             chosen_count: 0,
             turn_open: false,
+            stepping: false,
             stopped: false,
             finalized: false,
         })
@@ -80,6 +97,49 @@ impl Simulator {
     pub fn pending(&self) -> &[Envelope] {
         &self.pending
     }
+    pub fn next_input_id(&self) -> InputId {
+        InputId(self.next_input)
+    }
+    pub fn live_incarnation(&self, node: NodeId) -> Option<Incarnation> {
+        self.nodes
+            .get(&node)
+            .and_then(|live| live.as_ref())
+            .map(|_| self.incarnations[&node])
+    }
+    pub fn crash_arm(&self) -> Option<CrashArm> {
+        self.crash_arm
+    }
+    pub fn arm_crash(
+        &mut self,
+        node: NodeId,
+        input_id: InputId,
+        completed_results: usize,
+    ) -> Result<()> {
+        self.running()?;
+        if self.header.schema != 2 || self.stepping {
+            return Err("crash arms require schema two and a completed step".into());
+        }
+        if self.crash_arm.is_some() || input_id.0 < self.next_input {
+            return Err("crash arm is already pending or names a past input".into());
+        }
+        let incarnation = self
+            .live_incarnation(node)
+            .ok_or("crash arm requires a live process")?;
+        let arm = CrashArm {
+            node,
+            incarnation,
+            input_id,
+            completed_results,
+        };
+        self.record("bench".into(), "arm_crash", "completed_effects", json!(arm))?;
+        self.crash_arm = Some(arm);
+        Ok(())
+    }
+    fn stamp_process(&self, node: NodeId, fields: &mut Value) {
+        if self.header.schema == 2 {
+            fields["incarnation"] = json!(self.incarnations[&node]);
+        }
+    }
     pub fn effective_partitions(&self) -> BTreeMap<(NodeId, NodeId), u64> {
         self.partitions
             .iter()
@@ -98,51 +158,105 @@ impl Simulator {
         self.recorder
             .append(Event::new(self.tick, who, what, why, fields))
     }
-    pub fn spawn(&mut self, node: NodeId, inhabitant: Box<dyn Node>) -> Result<()> {
+    pub fn spawn(&mut self, node: NodeId) -> Result<()> {
         self.running()?;
-        if self.nodes.contains_key(&node)
-            || !self.header.nodes.iter().any(|s| s.node == node)
-            || inhabitant.crashed()
-        {
-            return Err(
-                "spawn requires an unused configured identity and a live inhabitant".into(),
-            );
+        if self.stepping || self.nodes.contains_key(&node) {
+            return Err("spawn requires an unused configured identity between steps".into());
         }
-        self.record("bench".into(), "spawn", "node", json!({"node":node}))?;
-        self.nodes.insert(node, inhabitant);
+        let spec = self
+            .header
+            .nodes
+            .iter()
+            .find(|spec| spec.node == node)
+            .ok_or("spawn outside configured topology")?;
+        let inhabitant = (self.factory)(spec, &[])?;
+        let fields = if self.header.schema == 2 {
+            json!({"node":node,"incarnation":Incarnation(0),"input_id":null,"abandoned_desires":[]})
+        } else {
+            json!({"node":node})
+        };
+        self.record("bench".into(), "spawn", "node", fields)?;
+        self.nodes.insert(node, Some(inhabitant));
+        self.incarnations.insert(node, Incarnation(0));
         self.persistent.insert(node, Vec::new());
         self.chosen.insert(node, BTreeMap::new());
+        self.claim_incarnations.insert(node, BTreeMap::new());
+        Ok(())
+    }
+    pub fn spawn_all(&mut self) -> Result<()> {
+        for index in 0..self.header.nodes.len() {
+            self.spawn(self.header.nodes[index].node)?;
+        }
         Ok(())
     }
     pub fn crash(&mut self, node: NodeId) -> Result<()> {
         self.running()?;
-        if !self.nodes.contains_key(&node) {
-            return Err("cannot crash absent node".into());
+        if self.stepping {
+            return Err("ordinary crash requires a completed step".into());
         }
-        if self.nodes[&node].crashed() {
-            return Err("cannot crash an already crashed node".into());
-        }
-        self.record("bench".into(), "crash", "node", json!({"node":node}))?;
-        self.nodes.get_mut(&node).unwrap().set_crashed(true);
+        self.end_lifetime(node, None, Vec::new(), None)
+    }
+    fn end_lifetime(
+        &mut self,
+        node: NodeId,
+        input_id: Option<InputId>,
+        abandoned_desires: Vec<DesireId>,
+        cut: Option<CrashArm>,
+    ) -> Result<()> {
+        let incarnation = self
+            .live_incarnation(node)
+            .ok_or("cannot crash absent or crashed node")?;
+        let fields = if self.header.schema == 2 {
+            json!({"node":node,"incarnation":incarnation,"input_id":input_id,"abandoned_desires":abandoned_desires,"cut":cut})
+        } else {
+            json!({"node":node})
+        };
+        self.record("bench".into(), "crash", "node", fields)?;
+        self.nodes.get_mut(&node).unwrap().take();
         Ok(())
     }
-    /// Retains the old flag-flip model explicitly. This is not honest recovery.
     pub fn recover(&mut self, node: NodeId) -> Result<()> {
         self.running()?;
-        if !self.nodes.contains_key(&node) {
-            return Err("cannot resume absent node".into());
+        if self.header.schema != 2 {
+            return Err("retained-state recovery is historical only".into());
         }
-        if !self.nodes[&node].crashed() {
-            return Err("cannot resume a live node".into());
+        if self.stepping {
+            return Err("recovery requires a completed step".into());
         }
-        self.record(
-            "bench".into(),
-            "recover",
-            "node",
-            json!({"node":node,"model":"retained_state"}),
-        )?;
-        self.nodes.get_mut(&node).unwrap().set_crashed(false);
-        Ok(())
+        match self.nodes.get(&node) {
+            None => return Err("cannot recover absent node".into()),
+            Some(Some(_)) => return Err("cannot recover a live node".into()),
+            Some(None) => {}
+        }
+        let previous = self.incarnations[&node];
+        let next = Incarnation(previous.0.checked_add(1).ok_or("incarnation exhausted")?);
+        let spec = self
+            .header
+            .nodes
+            .iter()
+            .find(|spec| spec.node == node)
+            .unwrap();
+        let records = &self.persistent[&node];
+        let count = records.len();
+        let prefix = tape::save_prefix_hash(records);
+        let result = (self.factory)(spec, records);
+        let (incarnation, outcome, reason) = match &result {
+            Ok(_) => (next, "fulfilled", None),
+            Err(error) => (previous, "failed", Some(error.as_str())),
+        };
+        self.record("bench".into(), "recover", "node", json!({
+            "node":node,"incarnation":incarnation,"previous_incarnation":previous,
+            "model":"reconstructed","outcome":outcome,"reason":reason,
+            "save_count":count,"save_prefix_sha256":prefix,"input_id":null,"abandoned_desires":[]
+        }))?;
+        match result {
+            Ok(inhabitant) => {
+                self.nodes.insert(node, Some(inhabitant));
+                self.incarnations.insert(node, next);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
     pub fn partition(&mut self, from: NodeId, to: NodeId, duration: u64) -> Result<()> {
         self.running()?;
@@ -170,7 +284,7 @@ impl Simulator {
     fn unavailable(&self, node: NodeId) -> Option<&'static str> {
         match self.nodes.get(&node) {
             None => Some("missing_recipient"),
-            Some(n) if n.crashed() => Some("crashed_recipient"),
+            Some(None) => Some("crashed_recipient"),
             _ => None,
         }
     }
@@ -202,6 +316,17 @@ impl Simulator {
             json!({}),
         ))?;
         self.tick = next;
+        self.stepping = true;
+        let due_ticks: Vec<_> = if self.header.world.tick_interval > 0
+            && self.tick.is_multiple_of(self.header.world.tick_interval)
+        {
+            self.nodes
+                .keys()
+                .filter_map(|&node| self.live_incarnation(node).map(|inc| (node, inc)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Freeze readiness at the start of the tick, preserving queue order.
         // A zero-latency send from a turn below waits until the following tick.
         let ready: Vec<MessageId> = self
@@ -224,11 +349,17 @@ impl Simulator {
                 .unwrap();
             let envelope = self.pending[index].clone();
             let mut fields = tape::envelope_fields(&envelope);
+            if self.header.schema == 2 {
+                fields["from_incarnation"] = json!(self.message_incarnations[&id]);
+            }
             if let Some(reason) = self.unavailable(envelope.to) {
                 fields["reason"] = json!(reason);
                 self.record("bench".into(), "drop", "message", fields)?;
                 self.pending.remove(index);
             } else {
+                if self.header.schema == 2 {
+                    fields["to_incarnation"] = json!(self.incarnations[&envelope.to]);
+                }
                 self.record("bench".into(), "arrive", "message", fields)?;
                 self.pending.remove(index);
                 self.arrived.insert(id, envelope.clone());
@@ -246,19 +377,16 @@ impl Simulator {
                 self.partitions.remove(&(envelope.from, envelope.to));
             }
         }
-        let interval = self.header.world.tick_interval;
-        if interval > 0 && self.tick.is_multiple_of(interval) {
-            let nodes: Vec<NodeId> = self.nodes.keys().copied().collect();
-            for to in nodes {
-                if self.unavailable(to).is_none() {
-                    let input = Input::Tick {
-                        input_id: self.input_id(),
-                        to,
-                    };
-                    self.deliver(input)?;
-                }
+        for (to, incarnation) in due_ticks {
+            if self.live_incarnation(to) == Some(incarnation) {
+                let input = Input::Tick {
+                    input_id: self.input_id(),
+                    to,
+                };
+                self.deliver(input)?;
             }
         }
+        self.stepping = false;
         let count = self
             .chosen
             .values()
@@ -291,7 +419,14 @@ impl Simulator {
     fn deliver(&mut self, input: Input) -> Result<()> {
         let node = input.to();
         let input_id = input.input_id();
-        let (why, fields) = tape::input_fields(&input);
+        let (why, mut fields) = tape::input_fields(&input);
+        self.stamp_process(node, &mut fields);
+        if self.header.schema == 2
+            && let Input::Message { envelope, .. } = &input
+        {
+            fields["from_incarnation"] = json!(self.message_incarnations[&envelope.message_id]);
+            fields["to_incarnation"] = json!(self.incarnations[&node]);
+        }
         self.record(tape::actor(node), "dispatch", why, fields)?;
         self.turn_open = true;
         if let Input::Message { envelope, .. } = &input {
@@ -303,6 +438,8 @@ impl Simulator {
         self.nodes
             .get_mut(&node)
             .unwrap()
+            .as_mut()
+            .expect("dispatch requires a live process")
             .receive(&mut Context::new(node, &mut desires), &input);
         let result = self.answer_and_drain(node, input_id, desires);
         if result.is_ok() {
@@ -312,35 +449,96 @@ impl Simulator {
         }
         result
     }
+    fn cut_after(
+        &mut self,
+        node: NodeId,
+        input: InputId,
+        first_desire: u64,
+        completed: usize,
+        count: usize,
+    ) -> Result<bool> {
+        let Some(arm) = self.crash_arm.filter(|arm| {
+            arm.node == node
+                && arm.incarnation == self.incarnations[&node]
+                && arm.input_id == input
+                && arm.completed_results == completed
+        }) else {
+            return Ok(false);
+        };
+        let abandoned = (completed..count)
+            .map(|offset| DesireId(first_desire + offset as u64))
+            .collect();
+        self.end_lifetime(
+            node,
+            (completed < count).then_some(input),
+            abandoned,
+            Some(arm),
+        )?;
+        self.crash_arm = None;
+        Ok(true)
+    }
     fn answer_and_drain(
         &mut self,
         node: NodeId,
         input: InputId,
         desires: Vec<Desire>,
     ) -> Result<()> {
-        let mut answer = Vec::new();
-        for desire in desires {
+        let first_desire = self.next_desire;
+        let count = desires.len();
+        for desire in &desires {
             let id = DesireId(self.next_desire);
             self.next_desire += 1;
-            let (why, fields) = tape::desire_fields(node, input, id, &desire);
+            let (why, mut fields) = tape::desire_fields(node, input, id, desire);
+            self.stamp_process(node, &mut fields);
             self.record(tape::actor(node), "desire", why, fields)?;
-            answer.push((id, desire));
         }
-        self.record(
-            tape::actor(node),
-            "close",
-            "receive",
-            json!({"node":node,"input_id":input,"count":answer.len()}),
-        )?;
-        for (id, desire) in answer {
+        let mut close = json!({"node":node,"input_id":input,"count":count});
+        self.stamp_process(node, &mut close);
+        self.record(tape::actor(node), "close", "receive", close)?;
+        if self.crash_arm.is_some_and(|arm| {
+            arm.node == node
+                && arm.incarnation == self.incarnations[&node]
+                && arm.input_id == input
+                && arm.completed_results > count
+        }) {
+            return Err("scenario crash cut exceeds the returned answer length".into());
+        }
+        if self.cut_after(node, input, first_desire, 0, count)? {
+            return Ok(());
+        }
+        for (index, desire) in desires.into_iter().enumerate() {
+            let id = DesireId(first_desire + index as u64);
             let (why, mut fields) = tape::desire_fields(node, input, id, &desire);
+            self.stamp_process(node, &mut fields);
             if matches!(desire, Desire::Send { .. }) {
                 fields["message_id"] = json!(MessageId(self.next_message));
                 self.next_message += 1;
+                if self.header.schema == 2 {
+                    fields["from_incarnation"] = json!(self.incarnations[&node]);
+                }
             }
             self.record("bench".into(), "attempt", why, fields.clone())?;
+            if matches!(desire, Desire::Send { .. }) {
+                self.message_incarnations.insert(
+                    serde_json::from_value(fields["message_id"].clone()).unwrap(),
+                    self.incarnations[&node],
+                );
+            }
             let refusal = if let Desire::Commit { slot, entry } = &desire {
-                agreement_refusal(&self.chosen, node, *slot, entry)
+                if self.header.schema == 2 {
+                    let (classification, refusal) = classify_claim(
+                        &self.chosen,
+                        &self.claim_incarnations,
+                        node,
+                        self.incarnations[&node],
+                        *slot,
+                        entry,
+                    );
+                    fields["classification"] = json!(classification);
+                    refusal
+                } else {
+                    agreement_refusal(&self.chosen, node, *slot, entry)
+                }
             } else {
                 None
             };
@@ -381,7 +579,14 @@ impl Simulator {
                 Desire::Save { record } => self.persistent.get_mut(&node).unwrap().push(record),
                 Desire::Commit { slot, entry } => {
                     self.chosen.get_mut(&node).unwrap().insert(slot, entry);
+                    self.claim_incarnations
+                        .get_mut(&node)
+                        .unwrap()
+                        .insert(slot, self.incarnations[&node]);
                 }
+            }
+            if self.cut_after(node, input, first_desire, index + 1, count)? {
+                return Ok(());
             }
         }
         Ok(())
@@ -393,6 +598,10 @@ impl Simulator {
             || p.chosen != self.chosen
             || p.pending != self.pending
             || p.arrived != self.arrived
+            || p.incarnations != self.incarnations
+            || p.message_incarnations != self.message_incarnations
+            || p.claim_incarnations != self.claim_incarnations
+            || p.crash_arm != self.crash_arm
             || p.effective_partitions() != self.effective_partitions()
         {
             return Err("tape projections differ from live world state".into());
@@ -400,7 +609,7 @@ impl Simulator {
         let nodes: BTreeMap<_, _> = self
             .nodes
             .iter()
-            .map(|(id, node)| (*id, node.crashed()))
+            .map(|(id, node)| (*id, node.is_none()))
             .collect();
         if nodes != p.nodes {
             return Err("tape lifecycle projection differs from live nodes".into());

@@ -14,7 +14,6 @@ pub struct PingPongNode {
     count: i32,
     tick_count: u64,
     next_seq: u64,
-    crashed: bool,
 }
 
 impl PingPongNode {
@@ -24,7 +23,6 @@ impl PingPongNode {
             count,
             tick_count: 0,
             next_seq: 0,
-            crashed: false,
         }
     }
 
@@ -59,13 +57,5 @@ impl Node for PingPongNode {
                 panic!("ping/pong does not accept client input");
             }
         }
-    }
-
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }

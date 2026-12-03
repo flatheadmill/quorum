@@ -48,6 +48,19 @@ impl Decision {
         }
     }
 
+    fn require_memory(&mut self, gaps: &[String]) {
+        if gaps.is_empty() {
+            return;
+        }
+        self.gaps.extend_from_slice(gaps);
+        self.gaps.sort();
+        self.gaps.dedup();
+        if self.verdict == Verdict::Established {
+            self.verdict = Verdict::Indeterminate;
+            self.reason = "receiver_memory_crosses_unsupported_recovery";
+        }
+    }
+
     fn value(&self) -> Value {
         json!({
             "verdict":self.verdict.name(), "support":self.support,
@@ -106,9 +119,14 @@ impl<'a> Account<'a> {
         }
     }
 
-    fn initial_gap(&self, node: NodeId) -> Option<(&'static str, Vec<String>)> {
-        if self.evidence.config(node).is_some() {
+    fn initial_gap(&self, node: NodeId, boundary: usize) -> Option<(&'static str, Vec<String>)> {
+        if self.evidence.config_at(node, boundary).is_some() {
             None
+        } else if self.evidence.config(node).is_some() {
+            Some((
+                "unsupported_reconstructed_recovery",
+                self.evidence.contract_gaps(node, boundary),
+            ))
         } else if self.evidence.claimed.contains(&node) {
             Some((
                 "malformed_configuration",
@@ -121,7 +139,7 @@ impl<'a> Account<'a> {
 
     fn missing_knowledge(&self, node: NodeId, boundary: usize) -> Option<Decision> {
         let mut gaps = self.evidence.input_gap_ids(node, boundary);
-        if let Some((reason, initial)) = self.initial_gap(node) {
+        if let Some((reason, initial)) = self.initial_gap(node, boundary) {
             gaps.extend(initial);
             Some(Decision::new(
                 Verdict::Indeterminate,
@@ -185,13 +203,18 @@ impl<'a> Account<'a> {
             Some(Input::Message { envelope, .. }) => Some(envelope.message_id),
             _ => None,
         };
-        json!({
+        let mut source = json!({
             "desire_id":receipt.parent, "message_id":message_id,
             "desire_line":output.map(|o| o.desire_line),
             "close_line":output.and_then(|o| o.close_line),
             "attempt_line":output.and_then(|o| o.attempt_line),
             "result_line":output.and_then(|o| o.result_line)
-        })
+        });
+        if self.evidence.replacement_report() {
+            source["from_incarnation"] = json!(output.map(|output| output.incarnation));
+            source["to_incarnation"] = json!(self.evidence.input_incarnation(receipt.input));
+        }
+        source
     }
 
     fn accepted_support(&self, key: Key, ballot: Ballot, receipt: Receipt) -> (Decision, Value) {
@@ -231,20 +254,21 @@ impl<'a> Account<'a> {
             );
         }
         let mut gaps = self.evidence.save_gap_ids(receipt.sender, admission);
-        let (verdict, reason) = if let Some((reason, initial)) = self.initial_gap(receipt.sender) {
-            gaps.extend(initial);
-            (Verdict::Indeterminate, reason)
-        } else if !gaps.is_empty() {
-            (
-                Verdict::Indeterminate,
-                "unreadable_fulfilled_save_before_reply_admission",
-            )
-        } else {
-            (
-                Verdict::Violated,
-                "matching_acceptance_not_fulfilled_before_reply_admission",
-            )
-        };
+        let (verdict, reason) =
+            if let Some((reason, initial)) = self.initial_gap(receipt.sender, admission) {
+                gaps.extend(initial);
+                (Verdict::Indeterminate, reason)
+            } else if !gaps.is_empty() {
+                (
+                    Verdict::Indeterminate,
+                    "unreadable_fulfilled_save_before_reply_admission",
+                )
+            } else {
+                (
+                    Verdict::Violated,
+                    "matching_acceptance_not_fulfilled_before_reply_admission",
+                )
+            };
         let mut counterevidence = vec![output.desire_line, admission, receipt.line];
         counterevidence.extend(output.close_line);
         (
@@ -282,6 +306,26 @@ impl<'a> Account<'a> {
                 paths: Vec::new(),
             });
         }
+        let evidence = self.evidence;
+        let recoveries: Vec<_> = evidence
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding["kind"] == "unsupported_recovery"
+                    && finding["node"].as_i64() == Some(i64::from(key.node.0))
+            })
+            .filter_map(|finding| {
+                let line = finding["first_line"].as_u64()? as usize;
+                (line < key.boundary).then_some((line, finding["id"].as_str()?))
+            })
+            .collect();
+        let receiver_gaps = |receipt_line| {
+            recoveries
+                .iter()
+                .filter(|(line, _)| receipt_line < *line)
+                .map(|(_, id)| (*id).to_owned())
+                .collect::<Vec<_>>()
+        };
         let mut accepted: BTreeMap<Ballot, BTreeMap<NodeId, Vec<Receipt>>> = BTreeMap::new();
         let mut chosen = Vec::new();
         let mut paths = Vec::new();
@@ -291,6 +335,9 @@ impl<'a> Account<'a> {
                 continue;
             };
             if line >= key.boundary || input.to() != key.node {
+                continue;
+            }
+            if !self.evidence.same_lifetime(key.node, line, key.boundary) {
                 continue;
             }
             let Input::Message { envelope, .. } = input else {
@@ -353,22 +400,52 @@ impl<'a> Account<'a> {
             let mut established = 0;
             let mut uncertain = 0;
             let mut support = Vec::new();
+            let mut uncertain_support = Vec::new();
             let mut counterevidence = Vec::new();
             let mut gaps = Vec::new();
             let mut local_support = Vec::new();
+            let mut remembered = 0;
+            let mut remembered_support = Vec::new();
+            let mut local_gaps = Vec::new();
             let mut uncertainty_reason = None;
             for (acceptor, receipts) in &members {
                 let mut receipt_paths = Vec::new();
                 let mut alternatives = Vec::new();
+                let mut member_remembered = false;
+                let mut member_gaps = Vec::new();
                 for (index, receipt) in receipts.iter().enumerate() {
                     local_support.push(receipt.line);
-                    let (decision, join) = self.accepted_support(key, ballot, *receipt);
-                    receipt_paths.push(json!({
+                    let crossed = receiver_gaps(receipt.line);
+                    if crossed.is_empty() {
+                        member_remembered = true;
+                        if !recoveries.is_empty() {
+                            remembered_support.push(receipt.line);
+                        }
+                    }
+                    let (mut decision, join) = self.accepted_support(key, ballot, *receipt);
+                    let mut path = json!({
                         "input_id":receipt.input, "dispatch_line":receipt.line,
                         "duplicate_member":index != 0,
                         "durable_support":decision.value(), "join":join
-                    }));
+                    });
+                    if !crossed.is_empty() {
+                        // The durable leaf remains true; only this receiver's
+                        // ability to retain the receipt is unavailable.
+                        path["receiver_memory"] = json!({
+                            "verdict":"indeterminate","boundary_line":key.boundary,
+                            "support":[receipt.line],"counterevidence":[],"gaps":crossed,
+                            "reason":"receiver_memory_crosses_unsupported_recovery"
+                        });
+                        decision.require_memory(&crossed);
+                        member_gaps.extend(crossed);
+                    }
+                    receipt_paths.push(path);
                     alternatives.push(decision);
+                }
+                if member_remembered {
+                    remembered += 1;
+                } else {
+                    local_gaps.extend(member_gaps);
                 }
                 if let Some(decision) = alternatives
                     .iter()
@@ -383,6 +460,7 @@ impl<'a> Account<'a> {
                     uncertain += 1;
                     uncertainty_reason.get_or_insert(decision.reason);
                     for alternative in &alternatives {
+                        uncertain_support.extend_from_slice(&alternative.support);
                         gaps.extend(alternative.gaps.iter().cloned());
                         counterevidence.extend_from_slice(&alternative.counterevidence);
                     }
@@ -393,13 +471,25 @@ impl<'a> Account<'a> {
                 }
                 member_paths.push(json!({"acceptor":acceptor,"receipts":receipt_paths}));
             }
-            let local = if members.len() >= quorum {
+            let local = if remembered >= quorum {
                 Decision::new(
                     Verdict::Established,
-                    local_support,
+                    if recoveries.is_empty() {
+                        local_support
+                    } else {
+                        remembered_support
+                    },
                     Vec::new(),
                     Vec::new(),
                     "matching_received_accepted_quorum",
+                )
+            } else if members.len() >= quorum {
+                Decision::new(
+                    Verdict::Indeterminate,
+                    local_support,
+                    Vec::new(),
+                    local_gaps,
+                    "receiver_memory_crosses_unsupported_recovery",
                 )
             } else {
                 Decision::new(
@@ -410,6 +500,9 @@ impl<'a> Account<'a> {
                     "insufficient_distinct_header_acceptors_for_exact_tuple",
                 )
             };
+            if established < quorum {
+                support.extend(uncertain_support);
+            }
             let transitive = if established >= quorum {
                 Decision::new(
                     Verdict::Established,
@@ -445,15 +538,17 @@ impl<'a> Account<'a> {
             transitive_alternatives.push(transitive);
         }
         for (ballot, receipt) in chosen {
-            let local = Decision::new(
+            let mut local = Decision::new(
                 Verdict::Established,
                 vec![receipt.line],
                 Vec::new(),
                 Vec::new(),
                 "matching_received_chosen",
             );
+            let crossed = receiver_gaps(receipt.line);
+            local.require_memory(&crossed);
             let source = self.source(receipt);
-            let (transitive, sender_knowledge) = if let Some(output) = source {
+            let (mut transitive, sender_knowledge) = if let Some(output) = source {
                 let admission = output.attempt_line.expect("source has an admission");
                 if admission < key.boundary {
                     let sender = self.knowledge(Key {
@@ -497,6 +592,7 @@ impl<'a> Account<'a> {
                     None,
                 )
             };
+            transitive.require_memory(&crossed);
             paths.push(json!({
                 "kind":"chosen", "ballot":ballot,"sender":receipt.sender,
                 "input_id":receipt.input,"dispatch_line":receipt.line,

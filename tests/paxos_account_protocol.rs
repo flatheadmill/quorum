@@ -11,11 +11,13 @@ use std::{
 // These are owned answers, not an invocation of the inhabitant or a replay
 // oracle. A supported declaration deliberately includes mutants: the account
 // must judge the contract rather than trust the implementation label.
+#[derive(Clone)]
 enum Trigger {
     Client,
     Tick,
     Message { from: i32, kind: &'static str },
 }
+#[derive(Clone)]
 struct Step {
     trigger: Trigger,
     answer: Vec<Desire>,
@@ -44,7 +46,6 @@ fn message(from: i32, kind: &'static str, answer: Vec<Desire>) -> Step {
 }
 struct Script {
     steps: VecDeque<Step>,
-    crashed: bool,
 }
 impl Node for Script {
     fn receive(&mut self, ctx: &mut Context, input: &Input) {
@@ -70,12 +71,6 @@ impl Node for Script {
                 Desire::Commit { slot, entry } => ctx.commit(slot, entry),
             }
         }
-    }
-    fn crashed(&self) -> bool {
-        self.crashed
-    }
-    fn set_crashed(&mut self, crashed: bool) {
-        self.crashed = crashed;
     }
 }
 struct Plan {
@@ -117,13 +112,10 @@ fn config(acceptors: &[i32], from_slot: u64, active: Option<i32>, round: u64) ->
 }
 struct Rig {
     sim: Simulator,
-    late: BTreeMap<i32, Script>,
 }
 impl Rig {
     fn spawn(&mut self, node: i32) {
-        self.sim
-            .spawn(NodeId(node), Box::new(self.late.remove(&node).unwrap()))
-            .unwrap();
+        self.sim.spawn(NodeId(node)).unwrap();
     }
 }
 fn fixture(acceptors: &[i32], from_slot: u64, plans: Vec<Plan>, ticks: bool, late: &[i32]) -> Rig {
@@ -165,23 +157,22 @@ fn fixture(acceptors: &[i32], from_slot: u64, plans: Vec<Plan>, ticks: bool, lat
         specs,
         acceptors.iter().map(|n| NodeId(*n)).collect(),
     );
-    let mut sim = Simulator::new(header, Box::new(io::sink())).unwrap();
-    let mut deferred = BTreeMap::new();
-    for (node, p) in all {
-        let script = Script {
-            steps: p.steps.into(),
-            crashed: false,
-        };
-        if late.contains(&node) {
-            deferred.insert(node, script);
-        } else {
-            sim.spawn(NodeId(node), Box::new(script)).unwrap();
+    let nodes: Vec<_> = all.keys().copied().collect();
+    let mut sim = Simulator::new(header, Box::new(io::sink()), move |spec, saves| {
+        if !saves.is_empty() {
+            return Err("protocol scripts cannot restore durable records".into());
+        }
+        Ok(Box::new(Script {
+            steps: all[&spec.node.0].steps.clone().into(),
+        }))
+    })
+    .unwrap();
+    for node in nodes {
+        if !late.contains(&node) {
+            sim.spawn(NodeId(node)).unwrap();
         }
     }
-    Rig {
-        sim,
-        late: deferred,
-    }
+    Rig { sim }
 }
 fn ordinary(plans: Vec<Plan>, ticks: bool) -> Simulator {
     fixture(&[1, 2, 3], 0, plans, ticks, &[]).sim

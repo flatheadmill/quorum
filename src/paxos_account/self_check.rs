@@ -2,7 +2,7 @@
 //! witnessed conflict. Only the two first certificates' causal histories count.
 use super::evidence::{Citations, Evidence, proposition};
 use super::protocol::{Message, Record};
-use crate::{DesireId, Input, InputId, NodeId, Slot};
+use crate::{DesireId, Incarnation, Input, InputId, NodeId, Slot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -65,6 +65,9 @@ fn history(e: &Evidence, pair: [&Value; 2], observations: &[Value], boundary: us
                     && observation["line"]
                         .as_u64()
                         .is_some_and(|line| line as usize <= parent_line)
+                    && observation["line"].as_u64().is_some_and(|line| {
+                        e.same_lifetime(output.node, line as usize, parent_line)
+                    })
                 {
                     for line in observation["dispatch_lines"]
                         .as_array()
@@ -133,7 +136,67 @@ fn history(e: &Evidence, pair: [&Value; 2], observations: &[Value], boundary: us
     history
 }
 
+fn lifetime_boundaries(
+    e: &Evidence,
+    history: &History,
+    boundary: usize,
+) -> BTreeMap<(NodeId, Incarnation), usize> {
+    let mut scopes = BTreeMap::<(NodeId, Incarnation), usize>::new();
+    for id in &history.outputs {
+        let output = &e.outputs[id];
+        let latest = [
+            Some(output.desire_line),
+            output.close_line,
+            output.attempt_line,
+            output.result_line,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|line| *line <= boundary)
+        .max()
+        .unwrap();
+        scopes
+            .entry((output.node, output.incarnation))
+            .and_modify(|line| *line = (*line).max(latest))
+            .or_insert(latest);
+    }
+    for id in &history.inputs {
+        let input = &e.projection.inputs[id];
+        let latest = e.projection.input_lines[id];
+        scopes
+            .entry((input.to(), e.input_incarnation(*id)))
+            .and_modify(|line| *line = (*line).max(latest))
+            .or_insert(latest);
+    }
+    scopes
+}
+
 fn coverage_gaps(e: &Evidence, history: &History, boundary: usize) -> Vec<String> {
+    if e.replacement_report()
+        || e.findings
+            .iter()
+            .any(|finding| finding["kind"] == "unsupported_recovery")
+    {
+        let mut gaps = BTreeSet::new();
+        for ((node, incarnation), latest) in lifetime_boundaries(e, history, boundary) {
+            gaps.extend(e.contract_gaps(node, latest));
+            gaps.extend(e.input_gap_ids(node, latest + 1));
+            gaps.extend(e.save_gap_ids(node, latest + 1));
+            for output in e.outputs.values() {
+                if output.node == node
+                    && output.incarnation == incarnation
+                    && output.close_line.is_some_and(|line| line <= latest)
+                    && output.message.as_ref().is_some_and(Result::is_err)
+                {
+                    let id = format!("send:{}", output.id.0);
+                    if e.findings.iter().any(|finding| finding["id"] == id) {
+                        gaps.insert(id);
+                    }
+                }
+            }
+        }
+        return gaps.into_iter().collect();
+    }
     let mut gaps = BTreeSet::new();
     for &node in &history.nodes {
         if e.config(node).is_none() {
@@ -196,7 +259,14 @@ fn unavailable_configurations(e: &Evidence, history: &History, nodes: &[NodeId])
                 .findings
                 .iter()
                 .filter(|finding| {
-                    finding["kind"] == "configuration" && finding["node"] == json!(node)
+                    (finding["kind"] == "configuration"
+                        || finding["kind"] == "unsupported_recovery"
+                            && history.lines.iter().next_back().is_some_and(|boundary| {
+                                finding["first_line"]
+                                    .as_u64()
+                                    .is_some_and(|line| line <= *boundary as u64)
+                            }))
+                        && finding["node"] == json!(node)
                 })
                 .map(|finding| finding["id"].clone())
                 .collect();
@@ -333,11 +403,23 @@ pub(super) fn evaluate(
             let slot = Slot(later["slot"].as_u64().unwrap());
             let history = history(e, [earlier, later], observations, boundary);
             let gaps = coverage_gaps(e, &history, boundary);
+            let scopes = (e.replacement_report()
+                || e.findings
+                    .iter()
+                    .any(|finding| finding["kind"] == "unsupported_recovery"))
+            .then(|| lifetime_boundaries(e, &history, boundary));
             let undeclared: Vec<_> = history
                 .nodes
                 .iter()
                 .copied()
-                .filter(|node| e.config(*node).is_none())
+                .filter(|node| {
+                    e.config(*node).is_none()
+                        || scopes.as_ref().is_some_and(|scopes| {
+                            scopes.iter().any(|((actor, _), line)| {
+                                actor == node && e.config_at(*node, *line).is_none()
+                            })
+                        })
+                })
                 .collect();
             let complete = undeclared.is_empty() && gaps.is_empty();
             let explanations: Vec<_> = obligations
