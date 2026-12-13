@@ -1,12 +1,14 @@
 //! Quorum — deterministic bench for consensus inhabitants.
 
 pub mod bridge;
+mod duties;
 pub mod multi_paxos;
 pub mod paxos_account;
 pub mod ping_pong;
 pub mod progress;
 pub mod projection;
 pub mod raft;
+mod raft_time;
 pub mod replacement_paxos;
 pub mod replacement_raft;
 pub mod replay;

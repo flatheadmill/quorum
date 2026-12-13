@@ -33,6 +33,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     ]
     .into_iter()
     .chain(crate::progress::NAMES)
+    .chain(crate::raft_time::names())
     .chain(crate::replacement_raft::SCENARIOS.iter().copied())
     .chain(crate::replacement_paxos::SCENARIOS.iter().copied())
 }
@@ -73,11 +74,15 @@ pub fn timed_factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn crate
     match spec.algorithm.as_str() {
         "wake-custody" => crate::wake::construct(spec, records),
         "legacy-tick" => crate::bridge::construct(spec, records),
+        crate::raft_time::cases::ALGORITHM => crate::raft_time::construct(spec, records),
         "judgment-raft" => crate::progress::construct(spec, records),
         other => Err(format!("no timed factory for algorithm {other}")),
     }
 }
 pub fn header(scenario: &str) -> Result<Header> {
+    if scenario.starts_with("R.") {
+        return crate::raft_time::header(scenario);
+    }
     if crate::progress::NAMES.contains(&scenario) {
         return crate::progress::header(scenario);
     }
@@ -200,6 +205,9 @@ pub fn header(scenario: &str) -> Result<Header> {
     Ok(header)
 }
 pub fn capture(scenario: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    if scenario.starts_with("R.") {
+        return crate::raft_time::capture(scenario, output);
+    }
     if crate::progress::NAMES.contains(&scenario) {
         return crate::progress::capture(scenario, output);
     }

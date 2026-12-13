@@ -250,10 +250,10 @@ cargo run --locked -- progress target/omitted.jsonl
 
 Strict replay checks custody; `progress` independently reads a projected
 tape. A successful command prints a report, **not** a passing verdict.
-Require both checks. Only declared `judge-*` cases are supported. These
+Require both checks. This section covers the `judge-*` cases. These
 exercise the judge with historical Raft on the legacy adapter. Filters
 change actual outputs before the host sees them, never a recorded row.
-No result certifies a new timing policy or the native progress matrix.
+No `judge-*` result certifies a new timing policy or the native progress matrix.
 Schema 2 retains its distinct-slot no-progress observation, not a timeout
 on knowledge, a quiet network or a leader's inactivity.
 
@@ -322,6 +322,59 @@ from work still open at the horizon. Compare `judge-work` with
 where all learning predates the marker. `judge-short-holds`,
 `judge-held-link` and `judge-outside-held` distinguish effective link
 failure from a fleeting hold and a non-silent outsider.
+
+## Schema 3: native timed Raft
+
+```sh
+cargo build --locked --offline
+target/debug/quorum capture R.high-term.0000 target/high-term.jsonl
+target/debug/quorum replay target/high-term.jsonl
+target/debug/quorum progress target/high-term.jsonl
+cargo test --locked --offline --lib raft_time::
+cargo test --locked --offline --lib progress::native::
+```
+
+The 1,137 `R.*.NNNN` cases are the Raft rows of revision B, verbatim
+in `src/raft_time/raft-b.jsonl`. The interval digest covers one compact
+row without its newline. Each `raft-time/1` node declares the case,
+ordered members and one profile. The factory checks the case/profile
+combination; the reader checks the complete header and ordered controls.
+Negative profiles cannot be combined. There is no Tick in this protocol.
+
+A Wake's opaque input id identifies one PreVote transmission, not an
+election term. The round echoes candidate, token, prospective term and
+last position. A valid response's higher **actual** term still matters
+after a restart even though its expired grant does not. Real candidacy
+requires the fulfilled term and self vote. A serving epoch starts with
+the dispatch completing a real vote quorum; the first Sends must come
+from that answer. The leadership Save precedes those Sends. Native
+`tagged_log_append` records, wire entries and Commit use `["noop"]` or
+`["cmd", value]`. A historical `log_append` of raw `["noop"]` is invalid
+here, not an implicit migration. A client submitting that same value
+now gets `["cmd", ["noop"]]`.
+
+Read `raft-time-progress/1` alongside strict replay. All citations are
+one-based. Setup separately checks the opening, cut, durable prefix,
+term relation and contact anchors. Premises use the same payload-blind
+host pass as the diagnostic adapter. The three tail advances settle host
+obligations only. Acquisition lists candidate epochs, grants, service
+to each required peer and losses. The trace separately checks advisory
+rounds, designated owner and correction budget. For inherited work, read
+both the Command and the new leadership Noop under each knowledge target.
+Only a Command placement creates client work.
+
+- `R.stale`, `R.pair` and `R.high-term` require bounded acquisition and
+  knowledge. The Noop-omission controls must acquire but leave x unknown.
+- Only `R.idle` and `R.omit-heartbeat` measure continuity from the first
+  eligible quorum. Reacquisition cannot repair a gap. Healthy idle also
+  requires owner 0. Diagnostic reset, equal-period and own-deadline
+  outcomes are observations, not additional native successes.
+- The directed-link controls withhold liveness conclusions. Inspect
+  actual learning and open work independently.
+- `R.grants` and `R.entries` are separate lifecycle supplements, not
+  matrix rows. Read `supplement` for the held grant's ancestry or the
+  four typed placements and Commit lines across recovery. Their planned
+  continuity failures remain visible.
 
 ## Multi-Paxos Calm
 

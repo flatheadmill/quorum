@@ -1,9 +1,10 @@
-//! Bounded tape judgments. The diagnostic vocabulary is historical Raft;
+//! Bounded tape judgments. Native and historical Raft have separate dialects;
 //! neither a simulator nor a protocol state snapshot enters a judgment.
 mod authority;
 mod fixtures;
 mod history;
 mod host;
+mod native;
 mod work;
 
 use crate::projection::{Projection, Tape};
@@ -162,6 +163,13 @@ pub fn examine(tape: &Tape) -> Result<Value> {
         .ok_or("progress requires a header")?;
     if h.schema != crate::time::SCHEMA {
         return Err("progress requires schema 3".into());
+    }
+    if h.scenario.starts_with("R.")
+        || h.nodes
+            .iter()
+            .any(|s| s.algorithm == crate::raft_time::cases::ALGORITHM)
+    {
+        return native::examine(tape, h);
     }
     let case = fixtures::declaration(&h.scenario)?;
     let mut expected = fixtures::header(&h.scenario)?;
