@@ -22,7 +22,21 @@ use serde_json::{Value, json};
 /// Examine original JSONL bytes, retaining the last world-valid prefix on a
 /// reader failure. Protocol interpretation faults never truncate this prefix.
 pub fn examine(bytes: &[u8]) -> Value {
-    let e = Evidence::read(bytes);
+    let mut e = Evidence::read(bytes);
+    // A valid timed world is not evidence for a historical Tick contract.
+    if e.projection
+        .header
+        .as_ref()
+        .is_some_and(|h| h.schema == crate::time::SCHEMA)
+    {
+        return json!({
+            "source_sha256": e.source_sha256,
+            "world":{"valid_rows":e.rows.len(),"total_rows":e.total_rows,"valid_prefix_bytes":e.valid_prefix_bytes,
+                "tail":e.projection.tail(),"account":e.projection.account(),"error":e.world_error,"stopped":e.projection.stopped},
+            "coverage":{"status":"unsupported","reason":"legacy Multi-Paxos account requires a Tick contract"}
+        });
+    }
+    e.index();
     let choices = fold::choices(&e);
     let mut obligations = fold::configuration(&e);
     let (agreement, mut observations) = fold::no_conflicts(&e, &choices);

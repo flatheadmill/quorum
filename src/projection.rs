@@ -1,6 +1,7 @@
 //! Interpret complete rows, including valid unfinished prefixes. No inhabitant
 //! code runs here; fulfilled effects alone form the durable and chosen views.
-use crate::tape::{self, Event, Header, actor};
+use crate::tape::{self, Effect, Event, Header, actor, has_lives};
+use crate::time::{self, Clock};
 use crate::{
     CrashArm, Desire, DesireId, Envelope, Incarnation, Input, InputId, MessageId, NodeId, Result,
     Slot,
@@ -15,7 +16,29 @@ pub struct Answer {
     pub input_id: InputId,
     pub incarnation: Incarnation,
     pub desires: Vec<(DesireId, Desire)>,
+    pub schedule: Option<(DesireId, time::Schedule)>,
     pub closed: bool,
+}
+impl Answer {
+    fn count(&self) -> usize {
+        self.desires.len() + usize::from(self.schedule.is_some())
+    }
+
+    fn ids(&self) -> impl Iterator<Item = DesireId> + '_ {
+        self.desires
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(self.schedule.map(|(id, _)| id))
+    }
+
+    fn matches(&self, index: usize, id: DesireId, effect: Effect) -> bool {
+        match effect {
+            Effect::Protocol(desire) => self.desires.get(index) == Some(&(id, desire)),
+            Effect::Schedule(schedule) => {
+                index == self.desires.len() && self.schedule == Some((id, schedule))
+            }
+        }
+    }
 }
 #[derive(Clone, Debug)]
 struct Drain {
@@ -55,10 +78,22 @@ pub struct Account {
     pub no_progress_due: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_arm: Option<CrashArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TimeAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeAccount {
+    pub clocks: BTreeMap<NodeId, Clock>,
+    pub awaiting_start: Option<NodeId>,
+    pub due_wakes: Vec<NodeId>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Projection {
     pub header: Option<Header>,
+    /// One-based line. Setup ends just before this optional schema-3 marker.
+    pub interval: Option<usize>,
     pub tick: u64,
     pub persistent: BTreeMap<NodeId, Vec<Value>>,
     pub chosen: BTreeMap<NodeId, BTreeMap<Slot, Value>>,
@@ -73,6 +108,9 @@ pub struct Projection {
     pub crash_arm: Option<CrashArm>,
     pub abandoned: BTreeMap<InputId, Vec<DesireId>>,
     pub inputs: BTreeMap<InputId, Input>,
+    pub timed_inputs: BTreeMap<InputId, time::Input>,
+    pub clocks: BTreeMap<NodeId, Clock>,
+    awaiting_start: Option<NodeId>,
     pub input_lines: BTreeMap<InputId, usize>,
     pub answers: BTreeMap<InputId, Answer>,
     pub history: BTreeMap<MessageId, Vec<(usize, String)>>,
@@ -144,7 +182,7 @@ impl Projection {
                 "header is missing a required nested field",
             )?;
             require(
-                matches!(header.schema, 1 | 2) && header.clock == "logical_tick",
+                (header.schema == 1 || has_lives(header.schema)) && header.clock == "logical_tick",
                 "unsupported schema or clock",
             )?;
             require(
@@ -155,6 +193,12 @@ impl Projection {
                     .is_some(),
                 "latency range overflows",
             )?;
+            if header.schema == time::SCHEMA {
+                require(
+                    header.world.tick_interval == 0 && header.world.deadlock_threshold == 0,
+                    "recorded time forbids legacy tick and deadlock policies",
+                )?;
+            }
             require(!header.nodes.is_empty(), "topology is empty")?;
             let mut ids = BTreeSet::new();
             for node in &header.nodes {
@@ -208,7 +252,7 @@ impl Projection {
         }
         if self
             .armed_answer()
-            .is_some_and(|(arm, answer)| arm.completed_results > answer.desires.len())
+            .is_some_and(|(arm, answer)| arm.completed_results > answer.count())
         {
             require(
                 row.what == "finalize" && row.get::<String>("reason")? == "interrupted",
@@ -227,7 +271,18 @@ impl Projection {
         // A prefix may stop before owed work. A later row cannot skip it.
         // Explicit interrupted/refused finalization records the remaining work.
         if row.what != "finalize" && self.active.is_none() && !cut_due {
-            if self.no_progress_due.is_some() {
+            if let Some(node) = self.awaiting_start {
+                let starts = row.what == "dispatch"
+                    && row.why == "start"
+                    && row.get::<NodeId>("to")? == node;
+                let arms = row.what == "arm_crash"
+                    && row.get::<NodeId>("node")? == node
+                    && row.get::<InputId>("input_id")? == InputId(self.next_input);
+                require(
+                    starts || arms,
+                    "construction must be followed by this life’s Start",
+                )?;
+            } else if self.no_progress_due.is_some() {
                 require(
                     row.what == "deadlock",
                     "required no-progress observation omitted",
@@ -261,11 +316,18 @@ impl Projection {
                             && row.get::<NodeId>("to")? == *node,
                         "configured tick dispatch omitted or reordered",
                     )?;
+                } else if let Some(node) = self.due_wakes().next() {
+                    require(
+                        row.what == "dispatch"
+                            && row.why == "wake"
+                            && row.get::<NodeId>("to")? == node,
+                        "due Wake omitted or reordered",
+                    )?;
                 }
             }
         }
         let expected_actor = match row.what.as_str() {
-            "dispatch" => actor(row.input()?.to()),
+            "dispatch" => actor(row.get("to")?),
             "desire" | "close" => actor(row.get("node")?),
             _ => "bench".into(),
         };
@@ -273,13 +335,13 @@ impl Projection {
             row.who == expected_actor,
             "actor does not own the witnessed operation",
         )?;
-        if schema == 2 {
+        if has_lives(schema) {
             if matches!(
                 row.what.as_str(),
                 "dispatch" | "desire" | "close" | "attempt" | "result"
             ) {
                 let node = if row.what == "dispatch" {
-                    row.input()?.to()
+                    row.get::<NodeId>("to")?
                 } else {
                     row.get("node")?
                 };
@@ -313,6 +375,17 @@ impl Projection {
             }
         }
         match row.what.as_str() {
+            "interval" => {
+                require(
+                    self.interval.is_none() && self.tail() == "between_turns",
+                    "interval must open once between turns",
+                )?;
+                require(
+                    hex(&row.get::<String>("case_sha256")?, 64),
+                    "invalid case digest",
+                )?;
+                self.interval = Some(self.rows + 1);
+            }
             "arm_crash" => {
                 require(
                     self.crash_arm.is_none() && self.step.is_none(),
@@ -334,10 +407,15 @@ impl Projection {
             }
             "advance" => {
                 self.tick = row.when;
+                for clock in self.clocks.values() {
+                    clock.observe(self.tick)?;
+                }
                 let ready = self
                     .pending
                     .iter()
-                    .filter(|e| e.deliver_tick <= self.tick && !self.blocked(e))
+                    .filter(|e| {
+                        e.deliver_tick <= self.tick && !self.blocked(e) && !self.paused(e.to)
+                    })
                     .map(|e| e.message_id)
                     .collect();
                 let interval = self.header.as_ref().unwrap().world.tick_interval;
@@ -364,7 +442,7 @@ impl Projection {
                     "spawn outside topology",
                 )?;
                 require(!self.nodes.contains_key(&node), "node spawned twice")?;
-                if schema == 2 {
+                if has_lives(schema) {
                     require(
                         row.get::<Incarnation>("incarnation")? == Incarnation(0),
                         "spawn must begin incarnation zero",
@@ -384,12 +462,15 @@ impl Projection {
                 self.nodes.insert(node, false);
                 self.persistent.insert(node, Vec::new());
                 self.chosen.insert(node, BTreeMap::new());
+                if schema == time::SCHEMA {
+                    self.owe_start(row, node)?;
+                }
             }
             "crash" => {
                 let node: NodeId = row.get("node")?;
                 self.alive(node)?;
                 let incarnation = self.incarnations[&node];
-                if schema == 2 {
+                if has_lives(schema) {
                     require(
                         row.get::<Incarnation>("incarnation")? == incarnation,
                         "crash does not end the live incarnation",
@@ -405,11 +486,10 @@ impl Projection {
                         let answer = &self.answers[&cut.input_id];
                         let abandoned = row.get::<Vec<DesireId>>("abandoned_desires")?;
                         require(
-                            abandoned.iter().copied().eq(answer
-                                .desires
+                            abandoned
                                 .iter()
-                                .skip(cut.completed_results)
-                                .map(|(id, _)| *id)),
+                                .copied()
+                                .eq(answer.ids().skip(cut.completed_results)),
                             "crash does not abandon exactly the unattempted suffix",
                         )?;
                         require(
@@ -431,6 +511,7 @@ impl Projection {
                     }
                 }
                 self.nodes.insert(node, true);
+                self.clocks.remove(&node);
                 self.lifetimes
                     .get_mut(&node)
                     .unwrap()
@@ -463,7 +544,7 @@ impl Projection {
                     )?;
                     require(
                         row.get::<String>("model")? == "reconstructed",
-                        "schema two requires reconstructed recovery",
+                        "incarnation custody requires reconstructed recovery",
                     )?;
                     let records = &self.persistent[&node];
                     require(
@@ -485,6 +566,9 @@ impl Projection {
                             )?;
                             self.nodes.insert(node, false);
                             self.incarnations.insert(node, next);
+                            if schema == time::SCHEMA {
+                                self.owe_start(row, node)?;
+                            }
                             self.lifetimes.get_mut(&node).unwrap().push(Lifetime {
                                 incarnation: next,
                                 start_line: self.rows + 1,
@@ -492,12 +576,30 @@ impl Projection {
                             });
                         }
                         "failed" => require(
-                            incarnation == previous && reason.is_some(),
+                            incarnation == previous
+                                && reason.is_some()
+                                && (schema != time::SCHEMA
+                                    || row.get::<Option<u64>>("offset")?.is_none()),
                             "failed reconstruction consumed an incarnation or omitted its reason",
                         )?,
                         _ => return Err("unknown reconstruction outcome".into()),
                     }
                 }
+            }
+            "pause" | "resume" => {
+                let node: NodeId = row.get("node")?;
+                let clock = self
+                    .clocks
+                    .get_mut(&node)
+                    .ok_or("pause outside a live process")?;
+                let paused = row.what == "pause";
+                require(
+                    self.step.is_none()
+                        && row.get::<Incarnation>("incarnation")? == clock.incarnation
+                        && clock.paused != paused,
+                    "invalid process pause transition",
+                )?;
+                clock.paused = paused;
             }
             "partition" => {
                 let from: NodeId = row.get("from")?;
@@ -509,53 +611,79 @@ impl Projection {
             "external" => {
                 let input = row.input()?;
                 self.allocate_input(input.input_id())?;
+                require(!self.paused(input.to()), "client admitted while paused")?;
                 self.clients.insert(input.input_id(), input);
             }
             "dispatch" => {
                 require(self.active.is_none(), "overlapping dispatch")?;
-                let input = row.input()?;
-                let node = input.to();
+                let id: InputId = row.get("input_id")?;
+                let node: NodeId = row.get("to")?;
                 self.alive(node)?;
                 require(
-                    !self.inputs.contains_key(&input.input_id()),
+                    !self.input_lines.contains_key(&id),
                     "input dispatched twice",
                 )?;
-                match &input {
-                    Input::Client { input_id, .. } => {
-                        require(
-                            self.clients.remove(input_id).as_ref() == Some(&input),
-                            "client dispatch differs from external input",
-                        )?;
+                if schema == time::SCHEMA {
+                    let input = row.timed_input()?;
+                    let clock = self.clocks.get(&node).ok_or("missing process clock")?;
+                    require(
+                        !clock.paused && input.observed_at == clock.observe(self.tick)?,
+                        "dispatch violates local clock or pause",
+                    )?;
+                    self.timed_inputs.insert(id, input);
+                }
+                if row.why == "start" {
+                    require(self.awaiting_start.take() == Some(node), "unexpected Start")?;
+                    self.allocate_input(id)?;
+                } else if row.why == "wake" {
+                    require(
+                        self.due_wakes().next() == Some(node),
+                        "Wake without a due registration",
+                    )?;
+                    self.clocks.get_mut(&node).unwrap().registration = None;
+                    self.allocate_input(id)?;
+                } else {
+                    let input = row.input()?;
+                    match &input {
+                        Input::Client { input_id, .. } => {
+                            require(
+                                self.clients.remove(input_id).as_ref() == Some(&input),
+                                "client dispatch differs from external input",
+                            )?;
+                        }
+                        Input::Message { envelope, .. } => {
+                            require(
+                                self.arrived.remove(&envelope.message_id).as_ref()
+                                    == Some(envelope),
+                                "dispatch without matching arrival",
+                            )?;
+                            self.allocate_input(input.input_id())?;
+                            self.history
+                                .get_mut(&envelope.message_id)
+                                .unwrap()
+                                .push((self.rows + 1, "dispatched".into()));
+                        }
+                        Input::Tick { .. } => {
+                            let interval = self.header.as_ref().unwrap().world.tick_interval;
+                            require(
+                                interval > 0 && self.tick > 0 && self.tick.is_multiple_of(interval),
+                                "tick outside configured policy",
+                            )?;
+                            let step = self.step.as_mut().ok_or("tick dispatch outside a step")?;
+                            require(
+                                step.ready.is_empty()
+                                    && step.ticks.front()
+                                        == Some(&(node, self.incarnations[&node])),
+                                "tick dispatch does not match step policy",
+                            )?;
+                            step.ticks.pop_front();
+                            self.allocate_input(input.input_id())?;
+                        }
                     }
-                    Input::Message { envelope, .. } => {
-                        require(
-                            self.arrived.remove(&envelope.message_id).as_ref() == Some(envelope),
-                            "dispatch without matching arrival",
-                        )?;
-                        self.allocate_input(input.input_id())?;
-                        self.history
-                            .get_mut(&envelope.message_id)
-                            .unwrap()
-                            .push((self.rows + 1, "dispatched".into()));
-                    }
-                    Input::Tick { .. } => {
-                        let interval = self.header.as_ref().unwrap().world.tick_interval;
-                        require(
-                            interval > 0 && self.tick > 0 && self.tick.is_multiple_of(interval),
-                            "tick outside configured policy",
-                        )?;
-                        let step = self.step.as_mut().ok_or("tick dispatch outside a step")?;
-                        require(
-                            step.ready.is_empty()
-                                && step.ticks.front() == Some(&(node, self.incarnations[&node])),
-                            "tick dispatch does not match step policy",
-                        )?;
-                        step.ticks.pop_front();
-                        self.allocate_input(input.input_id())?;
+                    if schema != time::SCHEMA {
+                        self.inputs.insert(id, input);
                     }
                 }
-                let id = input.input_id();
-                self.inputs.insert(id, input);
                 self.input_lines.insert(id, self.rows + 1);
                 self.answers.insert(
                     id,
@@ -564,6 +692,7 @@ impl Projection {
                         incarnation: self.incarnations[&node],
                         input_id: id,
                         desires: Vec::new(),
+                        schedule: None,
                         closed: false,
                     },
                 );
@@ -588,7 +717,14 @@ impl Projection {
                     "desire identity is not consecutive",
                 )?;
                 self.next_desire += 1;
-                answer.desires.push((id, row.desire()?));
+                require(
+                    answer.schedule.is_none(),
+                    "schedule must be the last desire",
+                )?;
+                match row.effect()? {
+                    Effect::Protocol(desire) => answer.desires.push((id, desire)),
+                    Effect::Schedule(s) => answer.schedule = Some((id, s)),
+                }
             }
             "close" => {
                 let active = self.active.as_ref().ok_or("close without dispatch")?;
@@ -600,11 +736,11 @@ impl Projection {
                     "close ancestry mismatch",
                 )?;
                 require(
-                    row.get::<u64>("count")? == answer.desires.len() as u64,
+                    row.get::<u64>("count")? == answer.count() as u64,
                     "answer count mismatch",
                 )?;
                 answer.closed = true;
-                if answer.desires.is_empty() {
+                if answer.count() == 0 {
                     self.active = None;
                 }
             }
@@ -639,15 +775,21 @@ impl Projection {
                 let node: NodeId = row.get("node")?;
                 let outcome: String = row.get("outcome")?;
                 let reason: Option<String> = row.get("reason")?;
-                let refused = if let Desire::Commit { slot, entry } = row.desire()? {
-                    if schema == 2 {
+                let effect = row.effect()?;
+                let refused = if let Effect::Schedule(s) = &effect {
+                    let observed = self.timed_inputs[&active.input_id].observed_at;
+                    s.deadline
+                        .filter(|&deadline| deadline <= observed)
+                        .map(|_| "non_future_deadline".to_owned())
+                } else if let Effect::Protocol(Desire::Commit { slot, ref entry }) = effect {
+                    if has_lives(schema) {
                         let (classification, refused) = classify_claim(
                             &self.chosen,
                             &self.claim_incarnations,
                             node,
                             self.incarnations[&node],
                             slot,
-                            &entry,
+                            entry,
                         );
                         require(
                             row.get::<String>("classification")? == classification,
@@ -655,7 +797,7 @@ impl Projection {
                         )?;
                         refused
                     } else {
-                        agreement_refusal(&self.chosen, node, slot, &entry)
+                        agreement_refusal(&self.chosen, node, slot, entry)
                     }
                 } else {
                     None
@@ -671,18 +813,21 @@ impl Projection {
                     "effect result contradicts world admission rules",
                 )?;
                 if refused.is_none() {
-                    match row.desire()? {
-                        Desire::Save { record } => {
+                    match effect {
+                        Effect::Schedule(s) => {
+                            self.clocks.get_mut(&node).unwrap().registration = s.deadline
+                        }
+                        Effect::Protocol(Desire::Save { record }) => {
                             self.persistent.get_mut(&node).unwrap().push(record)
                         }
-                        Desire::Commit { slot, entry } => {
+                        Effect::Protocol(Desire::Commit { slot, entry }) => {
                             self.chosen.get_mut(&node).unwrap().insert(slot, entry);
                             self.claim_incarnations
                                 .get_mut(&node)
                                 .unwrap()
                                 .insert(slot, self.incarnations[&node]);
                         }
-                        Desire::Send { .. } => {
+                        Effect::Protocol(Desire::Send { .. }) => {
                             let envelope = row.send_envelope()?;
                             let history = self
                                 .history
@@ -723,7 +868,7 @@ impl Projection {
                 active.attempt = None;
                 if let Some(reason) = refused {
                     self.stopped = Some(reason);
-                } else if active.next == self.answers[&active.input_id].desires.len() {
+                } else if active.next == self.answers[&active.input_id].count() {
                     self.active = None;
                 }
             }
@@ -830,6 +975,7 @@ impl Projection {
                             && self.clients.is_empty()
                             && self.arrived.is_empty()
                             && self.step.is_none()
+                            && self.awaiting_start.is_none()
                             && !cut_due
                             && self.no_progress_due.is_none(),
                         "ordinary finalization during unfinished local work",
@@ -846,6 +992,46 @@ impl Projection {
         }
         Ok(())
     }
+    fn owe_start(&mut self, row: &Event, node: NodeId) -> Result<()> {
+        let clock = Clock::new(self.incarnations[&node], row.get("offset")?);
+        clock.observe(self.tick)?;
+        self.clocks.insert(node, clock);
+        self.awaiting_start = Some(node);
+        Ok(())
+    }
+
+    fn paused(&self, node: NodeId) -> bool {
+        self.clocks.get(&node).is_some_and(|clock| clock.paused)
+    }
+
+    // Do not snapshot at advance: even the last ready message or the final
+    // completed-effect cut can still supersede an otherwise due registration.
+    fn due_wakes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let selecting = self.step.as_ref().is_some_and(|step| step.ready.is_empty())
+            && self.active.is_none()
+            && self.arrived.is_empty()
+            && self.clients.is_empty()
+            && self.stopped.is_none()
+            && !self.cut_due();
+        self.clocks
+            .iter()
+            .filter_map(move |(&node, clock)| (selecting && clock.due(self.tick)).then_some(node))
+    }
+
+    /// A client reserves an id at admission. Only its dispatch or drop can
+    /// settle whether the arm missed. Never move the arm to another input.
+    pub fn overtaken_arm(&self) -> Option<CrashArm> {
+        let arm = self.crash_arm?;
+        if arm.input_id.0 >= self.next_input || self.clients.contains_key(&arm.input_id) {
+            return None;
+        }
+        let matched = self
+            .answers
+            .get(&arm.input_id)
+            .is_some_and(|answer| answer.node == arm.node && answer.incarnation == arm.incarnation);
+        (!matched).then_some(arm)
+    }
+
     fn armed_answer(&self) -> Option<(CrashArm, &Answer)> {
         let arm = self.crash_arm?;
         let answer = self.answers.get(&arm.input_id)?;
@@ -865,7 +1051,7 @@ impl Projection {
                     && active.attempt.is_none()
                     && active.next == arm.completed_results
             }
-            None => arm.completed_results == answer.desires.len(),
+            None => arm.completed_results == answer.count(),
         }
     }
     fn finish_step(&mut self) {
@@ -882,6 +1068,12 @@ impl Projection {
             .as_ref()
             .is_some_and(|s| s.ready.is_empty() && s.ticks.is_empty())
         {
+            if self.header.as_ref().unwrap().schema == time::SCHEMA {
+                if !self.cut_due() && self.due_wakes().next().is_none() {
+                    self.step = None;
+                }
+                return;
+            }
             self.step = None;
             let count = self
                 .chosen
@@ -932,11 +1124,7 @@ impl Projection {
             .ok_or("effect without a closed answer")?;
         let answer = &self.answers[&active.input_id];
         require(answer.closed, "effect before answer close")?;
-        let (id, desire) = answer
-            .desires
-            .get(active.next)
-            .ok_or("effect beyond returned batch")?;
-        if self.header.as_ref().unwrap().schema == 2 {
+        if has_lives(self.header.as_ref().unwrap().schema) {
             require(
                 row.get::<Incarnation>("incarnation")? == answer.incarnation,
                 "effect incarnation differs from its answer",
@@ -945,8 +1133,7 @@ impl Projection {
         require(
             row.get::<NodeId>("node")? == answer.node
                 && row.get::<InputId>("parent_input_id")? == answer.input_id
-                && row.get::<DesireId>("desire_id")? == *id
-                && row.desire()? == *desire,
+                && answer.matches(active.next, row.get("desire_id")?, row.effect()?),
             "effect differs from next returned desire",
         )
     }
@@ -972,10 +1159,8 @@ impl Projection {
             }
             unreached.extend(
                 answer
-                    .desires
-                    .iter()
-                    .skip(active.next + usize::from(active.attempt.is_some()))
-                    .map(|(id, _)| *id),
+                    .ids()
+                    .skip(active.next + usize::from(active.attempt.is_some())),
             );
         }
         Account {
@@ -1014,6 +1199,15 @@ impl Projection {
                 .unwrap_or_default(),
             no_progress_due: self.no_progress_due,
             crash_arm: self.crash_arm,
+            time: self
+                .header
+                .as_ref()
+                .filter(|h| h.schema == time::SCHEMA)
+                .map(|_| TimeAccount {
+                    clocks: self.clocks.clone(),
+                    awaiting_start: self.awaiting_start,
+                    due_wakes: self.due_wakes().collect(),
+                }),
         }
     }
     pub fn tail(&self) -> &'static str {
@@ -1023,10 +1217,19 @@ impl Projection {
             "finalized"
         } else if self.stopped.is_some() {
             "refused"
+        } else if self.awaiting_start.is_some() {
+            "awaiting_start"
+        } else if self
+            .header
+            .as_ref()
+            .is_some_and(|h| h.schema == time::SCHEMA)
+            && self.cut_due()
+        {
+            "awaiting_crash"
         } else if let Some(active) = &self.active {
             let answer = &self.answers[&active.input_id];
             if !answer.closed {
-                if answer.desires.is_empty() {
+                if answer.count() == 0 {
                     "open_invocation"
                 } else {
                     "partial_answer"
@@ -1049,13 +1252,24 @@ impl Projection {
         if self
             .header
             .as_ref()
-            .is_some_and(|header| header.schema == 2)
+            .is_some_and(|header| has_lives(header.schema))
         {
             summary["incarnations"] = json!(self.incarnations);
             summary["lifetimes"] = json!(self.lifetimes);
             summary["message_incarnations"] = json!(self.message_incarnations);
             summary["claim_incarnations"] = json!(self.claim_incarnations);
             summary["abandoned"] = json!(self.abandoned);
+        }
+        if self
+            .header
+            .as_ref()
+            .is_some_and(|h| h.schema == time::SCHEMA)
+            && let Some(arm) = self.overtaken_arm()
+        {
+            summary["overtaken_arm"] = json!(arm);
+        }
+        if let Some(line) = self.interval {
+            summary["interval_line"] = json!(line);
         }
         summary
     }

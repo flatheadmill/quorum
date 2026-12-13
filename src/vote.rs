@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case", deny_unknown_fields)]
-enum Record {
+pub(crate) enum Record {
     CurrentTerm { term: u64 },
     VotedFor { term: u64, voted_for: NodeId },
     ClearedVote { term: u64 },
@@ -19,7 +19,7 @@ enum Record {
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Message {
+pub(crate) enum Message {
     Propose {
         value: Value,
     },
@@ -47,7 +47,7 @@ enum Message {
         match_index: i64,
     },
 }
-fn message(value: Value) -> Result<Message> {
+pub(crate) fn message(value: Value) -> Result<Message> {
     // Option denotes a required, nullable protocol field, not missing evidence.
     if value.get("type").and_then(Value::as_str) == Some("request_vote")
         && value.get("last_log_term").is_none()
@@ -94,6 +94,9 @@ pub fn verify(tape: &Tape) -> Result<Report> {
         .header
         .as_ref()
         .ok_or("vote check needs a header")?;
+    if header.schema == crate::time::SCHEMA {
+        return Err("legacy vote check requires a Tick contract".into());
+    }
     let members: BTreeSet<_> = header.acceptors.iter().copied().collect();
     let mut states: BTreeMap<_, _> = header
         .nodes

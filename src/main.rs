@@ -1,5 +1,5 @@
 use quorum::{
-    Result, paxos_account,
+    InputId, Result, bridge, paxos_account, progress,
     projection::{Projection, Tape},
     replay::{self, Mode},
     scenarios, vote,
@@ -14,6 +14,33 @@ fn run() -> Result<()> {
             for scenario in scenarios::names() {
                 println!("{scenario}");
             }
+        }
+        "bridge-capture" => {
+            if !matches!(args.len(), 3 | 5) {
+                return Err("usage: quorum bridge-capture <scenario> <new-directory> [old-input completed-results]".into());
+            }
+            let cut = if args.len() == 5 {
+                Some((
+                    InputId(args[3].parse().map_err(|_| "invalid input")?),
+                    args[4].parse().map_err(|_| "invalid result count")?,
+                ))
+            } else {
+                None
+            };
+            let pair = bridge::capture(&args[1], cut)?;
+            let dir = std::path::Path::new(&args[2]);
+            fs::create_dir(dir).map_err(|e| e.to_string())?;
+            fs::write(dir.join("old.jsonl"), pair.old).map_err(|e| e.to_string())?;
+            fs::write(dir.join("timed.jsonl"), pair.timed).map_err(|e| e.to_string())?;
+            println!("{}", json!(pair.report));
+        }
+        "bridge" => {
+            if args.len() != 3 {
+                return Err("usage: quorum bridge <old.jsonl> <timed.jsonl>".into());
+            }
+            let old = fs::read(&args[1]).map_err(|e| e.to_string())?;
+            let timed = fs::read(&args[2]).map_err(|e| e.to_string())?;
+            println!("{}", json!(bridge::compare(&old, &timed)?));
         }
         "capture" => {
             if args.len() != 3 {
@@ -43,28 +70,38 @@ fn run() -> Result<()> {
                 print!("{}", paxos_account::human(&report));
             }
         }
-        "inspect" | "replay" | "diagnose" | "vote" | "prefixes" => {
+        "inspect" | "replay" | "diagnose" | "vote" | "prefixes" | "progress" => {
             if args.len() != 2 {
                 return Err(
-                    "usage: quorum <inspect|replay|diagnose|vote|prefixes> <tape.jsonl>".into(),
+                    "usage: quorum <inspect|replay|diagnose|vote|prefixes|progress> <tape.jsonl>"
+                        .into(),
                 );
             }
             let bytes = fs::read(&args[1]).map_err(|e| e.to_string())?;
             let tape = Tape::read(&bytes)?;
             let report = match args[0].as_str() {
+                "progress" => progress::examine(&tape)?,
                 "inspect" => {
                     json!({"source_sha256":tape.sha256,"projection":tape.projection.summary()})
                 }
-                "replay" | "diagnose" => serde_json::to_value(replay::replay(
-                    &tape,
-                    if args[0] == "replay" {
+                "replay" | "diagnose" => {
+                    let mode = if args[0] == "replay" {
                         Mode::Strict
                     } else {
                         Mode::Diagnostic
-                    },
-                    scenarios::factory,
-                )?)
-                .unwrap(),
+                    };
+                    let report = if tape
+                        .projection
+                        .header
+                        .as_ref()
+                        .is_some_and(|h| h.schema == quorum::time::SCHEMA)
+                    {
+                        replay::timed(&tape, mode, scenarios::timed_factory)?
+                    } else {
+                        replay::replay(&tape, mode, scenarios::factory)?
+                    };
+                    serde_json::to_value(report).unwrap()
+                }
                 "vote" => serde_json::to_value(vote::verify(&tape)?).unwrap(),
                 "prefixes" => {
                     let mut classes = std::collections::BTreeMap::new();
@@ -85,7 +122,7 @@ fn run() -> Result<()> {
         }
         _ => {
             return Err(
-                "usage: quorum <scenario>|scenarios|capture|inspect|replay|diagnose|vote|prefixes|paxos-account".into(),
+                "usage: quorum <scenario>|scenarios|capture|bridge-capture|bridge|inspect|replay|diagnose|vote|prefixes|progress|paxos-account".into(),
             );
         }
     }

@@ -28,8 +28,11 @@ pub fn names() -> impl Iterator<Item = &'static str> {
         "calm",
         "duel-inclusion",
         "duel-exclusion",
+        "wake-custody",
+        "wake-cuts",
     ]
     .into_iter()
+    .chain(crate::progress::NAMES)
     .chain(crate::replacement_raft::SCENARIOS.iter().copied())
     .chain(crate::replacement_paxos::SCENARIOS.iter().copied())
 }
@@ -66,7 +69,21 @@ pub fn factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn Node>> {
         other => Err(format!("no factory for algorithm {other}")),
     }
 }
+pub fn timed_factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn crate::time::Node>> {
+    match spec.algorithm.as_str() {
+        "wake-custody" => crate::wake::construct(spec, records),
+        "legacy-tick" => crate::bridge::construct(spec, records),
+        "judgment-raft" => crate::progress::construct(spec, records),
+        other => Err(format!("no timed factory for algorithm {other}")),
+    }
+}
 pub fn header(scenario: &str) -> Result<Header> {
+    if crate::progress::NAMES.contains(&scenario) {
+        return crate::progress::header(scenario);
+    }
+    if matches!(scenario, "wake-custody" | "wake-cuts") {
+        return Ok(crate::wake::header(scenario));
+    }
     if crate::replacement_raft::SCENARIOS.contains(&scenario) {
         return crate::replacement_raft::header(scenario);
     }
@@ -183,14 +200,27 @@ pub fn header(scenario: &str) -> Result<Header> {
     Ok(header)
 }
 pub fn capture(scenario: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    if crate::progress::NAMES.contains(&scenario) {
+        return crate::progress::capture(scenario, output);
+    }
+    if matches!(scenario, "wake-custody" | "wake-cuts") {
+        return crate::wake::capture(scenario, output);
+    }
+    play(
+        scenario,
+        Simulator::new(header(scenario)?, output, factory)?,
+    )
+}
+
+// The bridge runs the very same external controls, not a translation of
+// observations (or answers) from the other host's tape.
+pub(crate) fn play(scenario: &str, mut sim: Simulator) -> Result<Simulator> {
     if crate::replacement_raft::SCENARIOS.contains(&scenario) {
-        return crate::replacement_raft::capture(scenario, output);
+        return crate::replacement_raft::play(scenario, sim);
     }
     if crate::replacement_paxos::SCENARIOS.contains(&scenario) {
-        return crate::replacement_paxos::capture(scenario, output);
+        return crate::replacement_paxos::play(scenario, sim);
     }
-    let header = header(scenario)?;
-    let mut sim = Simulator::new(header, output, factory)?;
     sim.spawn_all()?;
     if scenario == "calm" {
         for value in ["alpha", "beta", "gamma"] {

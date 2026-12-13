@@ -1,7 +1,7 @@
 //! Input-driven reexecution. Never calls the live scheduler or storage adapter.
 use crate::projection::{Projection, Tape};
-use crate::tape::{Implementation, NodeSpec};
-use crate::{Context, Desire, InputId, Node, NodeId, Result};
+use crate::tape::{Implementation, NodeSpec, has_lives};
+use crate::{Desire, InputId, Node, NodeId, Process, Result, time};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -27,17 +27,47 @@ pub fn replay(
     mode: Mode,
     mut factory: impl FnMut(&NodeSpec, &[Value]) -> Result<Box<dyn Node>>,
 ) -> Result<Report> {
+    run(tape, mode, false, |spec, records| {
+        factory(spec, records).map(Process::Legacy)
+    })
+}
+
+pub fn timed(
+    tape: &Tape,
+    mode: Mode,
+    mut factory: impl FnMut(&NodeSpec, &[Value]) -> Result<Box<dyn time::Node>>,
+) -> Result<Report> {
+    run(tape, mode, true, |spec, records| {
+        factory(spec, records).map(Process::Timed)
+    })
+}
+
+struct Answer {
+    id: InputId,
+    desires: Vec<Desire>,
+    schedule: Option<time::Schedule>,
+}
+
+fn run(
+    tape: &Tape,
+    mode: Mode,
+    timed: bool,
+    mut factory: impl FnMut(&NodeSpec, &[Value]) -> Result<Process>,
+) -> Result<Report> {
     let header = tape
         .projection
         .header
         .as_ref()
         .ok_or("cannot replay a prefix without a header")?;
+    if (header.schema == time::SCHEMA) != timed {
+        return Err("replay factory does not match input contract".into());
+    }
     let implementation = Implementation::current();
     if mode == Mode::Strict && header.implementation != implementation {
         return Err("strict replay requires the recorded implementation identity; diagnostic mode may compare changed code".into());
     }
-    let mut nodes: BTreeMap<NodeId, Box<dyn Node>> = BTreeMap::new();
-    let mut answer: Option<(InputId, Vec<Desire>)> = None;
+    let mut nodes: BTreeMap<NodeId, Process> = BTreeMap::new();
+    let mut answer: Option<Answer> = None;
     let mut projected = Projection::default();
     let mut completed = 0;
     let mut dispatched = 0;
@@ -59,7 +89,7 @@ pub fn replay(
                     .ok_or("crash without live replay inhabitant")?;
             }
             "recover" => {
-                if header.schema != 2 {
+                if !has_lives(header.schema) {
                     return Err("retained-state recovery is historical only".into());
                 }
                 let id: NodeId = row.get("node")?;
@@ -85,18 +115,24 @@ pub fn replay(
                 }
             }
             "dispatch" => {
-                let input = row.input()?;
-                let mut desires = Vec::new();
                 let node = nodes
-                    .get_mut(&input.to())
+                    .get_mut(&row.get::<NodeId>("to")?)
                     .ok_or("dispatch without inhabitant")?;
-                node.receive(&mut Context::new(input.to(), &mut desires), &input);
-                answer = Some((input.input_id(), desires));
+                let (desires, schedule) = node.answer(row)?;
+                answer = Some(Answer {
+                    id: row.get("input_id")?,
+                    desires,
+                    schedule,
+                });
                 dispatched += 1;
             }
             "close" => {
                 let id: InputId = row.get("input_id")?;
-                let (actual_id, actual) = answer.take().ok_or("close without replayed answer")?;
+                let Answer {
+                    id: actual_id,
+                    desires: actual,
+                    schedule,
+                } = answer.take().ok_or("close without replayed answer")?;
                 let expected: Vec<Desire> = tape.projection.answers[&id]
                     .desires
                     .iter()
@@ -115,6 +151,17 @@ pub fn replay(
                         first,
                         expected.get(first),
                         actual.get(first),
+                        projected.effects
+                    ));
+                }
+                let publication = tape.projection.answers[&id].schedule.map(|(_, s)| s);
+                if schedule != publication {
+                    return Err(format!(
+                        "line {}: protocol divergence at input {}, schedule: expected {:?}, got {:?}; stopped before this answer's effects ({} earlier results)",
+                        row.seq + 1,
+                        id.0,
+                        publication,
+                        schedule,
                         projected.effects
                     ));
                 }

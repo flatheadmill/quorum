@@ -83,12 +83,6 @@ pub fn header(name: &str) -> Result<Header> {
     Ok(header)
 }
 
-fn world(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
-    let mut sim = Simulator::new(header(name)?, output, factory)?;
-    sim.spawn_all()?;
-    Ok(sim)
-}
-
 fn advance(sim: &mut Simulator, horizon: u64) -> Result<()> {
     if !sim.run(horizon)? {
         return Err(format!(
@@ -199,10 +193,14 @@ fn relearning(sim: &mut Simulator) -> Result<()> {
 }
 
 pub fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    play(name, Simulator::new(header(name)?, output, factory)?)
+}
+
+pub(crate) fn play(name: &str, mut sim: Simulator) -> Result<Simulator> {
     if name == "raft-cut-sweep" {
-        return sweep_case(None, output);
+        return sweep(sim, None);
     }
-    let mut sim = world(name, output)?;
+    sim.spawn_all()?;
     if let Some(completed) = cut(name, "raft-election-cut-", 4) {
         election(&mut sim, completed)?;
     } else if let Some(completed) = cut(name, "raft-higher-term-cut-", 4) {
@@ -229,7 +227,17 @@ pub fn sweep_case(
     cut: Option<(NodeId, InputId, usize)>,
     output: Box<dyn Write>,
 ) -> Result<Simulator> {
-    let mut sim = world("raft-cut-sweep", output)?;
+    sweep(
+        Simulator::new(header("raft-cut-sweep")?, output, factory)?,
+        cut,
+    )
+}
+
+pub(crate) fn sweep(
+    mut sim: Simulator,
+    cut: Option<(NodeId, InputId, usize)>,
+) -> Result<Simulator> {
+    sim.spawn_all()?;
     if let Some((node, input, completed)) = cut {
         sim.arm_crash(node, input, completed)?;
     }

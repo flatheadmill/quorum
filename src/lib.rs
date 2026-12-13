@@ -1,8 +1,10 @@
 //! Quorum — deterministic bench for consensus inhabitants.
 
+pub mod bridge;
 pub mod multi_paxos;
 pub mod paxos_account;
 pub mod ping_pong;
+pub mod progress;
 pub mod projection;
 pub mod raft;
 pub mod replacement_paxos;
@@ -10,7 +12,9 @@ pub mod replacement_raft;
 pub mod replay;
 pub mod scenarios;
 pub mod tape;
+pub mod time;
 pub mod vote;
+mod wake;
 mod world;
 pub use world::Simulator;
 
@@ -113,7 +117,7 @@ pub struct Envelope {
 }
 
 // ---------------------------------------------------------------------------
-// Node — every inhabitant implements this
+// Node — historical Tick contract. Recorded-time inhabitants use time::Node.
 // ---------------------------------------------------------------------------
 
 pub trait Node {
@@ -122,6 +126,28 @@ pub trait Node {
 
 /// Effect-free construction from fixed configuration and fulfilled local records.
 pub type NodeFactory = dyn FnMut(&tape::NodeSpec, &[Value]) -> Result<Box<dyn Node>>;
+
+/// One execution path for both contracts, without extending the historical
+/// input and desire enums consumed by the old inhabitants and witnesses.
+enum Process {
+    Legacy(Box<dyn Node>),
+    Timed(Box<dyn time::Node>),
+}
+
+impl Process {
+    fn answer(&mut self, dispatch: &tape::Event) -> Result<(Vec<Desire>, Option<time::Schedule>)> {
+        let mut desires = Vec::new();
+        let mut ctx = Context::new(dispatch.get("to")?, &mut desires);
+        let schedule = match self {
+            Self::Legacy(node) => {
+                node.receive(&mut ctx, &dispatch.input()?);
+                None
+            }
+            Self::Timed(node) => node.receive(&mut ctx, &dispatch.timed_input()?),
+        };
+        Ok((desires, schedule))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

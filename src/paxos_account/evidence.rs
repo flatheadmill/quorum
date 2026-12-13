@@ -77,7 +77,7 @@ impl Evidence {
                 }
             }
         }
-        let mut evidence = Self {
+        Self {
             rows,
             projection,
             source_sha256: tape::hash(bytes),
@@ -92,12 +92,10 @@ impl Evidence {
             input_messages: BTreeMap::new(),
             acceptances: Vec::new(),
             findings: Vec::new(),
-        };
-        evidence.index();
-        evidence
+        }
     }
 
-    fn index(&mut self) {
+    pub(super) fn index(&mut self) {
         if let Some(header) = &self.projection.header {
             self.header_acceptors
                 .extend(header.acceptors.iter().copied());

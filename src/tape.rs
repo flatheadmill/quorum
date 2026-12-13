@@ -1,5 +1,5 @@
 //! JSONL witness grammar. Algorithm Values are nested, never merged into it.
-use crate::{Desire, DesireId, Envelope, Input, InputId, NodeId, Result};
+use crate::{Desire, DesireId, Envelope, Input, InputId, NodeId, Result, time};
 use serde::{
     Deserialize, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -79,6 +79,36 @@ impl Header {
     }
 }
 
+pub(crate) fn has_lives(schema: u32) -> bool {
+    matches!(schema, 2 | time::SCHEMA)
+}
+
+/// A complete returned batch comprises the old protocol desires followed
+/// by at most one publication. Both share identities, attempts and cuts.
+pub(crate) enum Effect {
+    Protocol(Desire),
+    Schedule(time::Schedule),
+}
+
+impl Effect {
+    pub(crate) fn fields(
+        &self,
+        node: NodeId,
+        input: InputId,
+        id: DesireId,
+    ) -> (&'static str, Value) {
+        match self {
+            Self::Protocol(desire) => desire_fields(node, input, id, desire),
+            Self::Schedule(schedule) => (
+                "schedule",
+                json!({
+                    "node":node, "parent_input_id":input, "desire_id":id, "deadline":schedule.deadline
+                }),
+            ),
+        }
+    }
+}
+
 /// The spine is always world-owned. Only world constructors supply these fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -139,6 +169,33 @@ impl Event {
             _ => Err("not a dispatch variant".into()),
         }
     }
+    pub fn timed_input(&self) -> Result<time::Input> {
+        let event = match self.why.as_str() {
+            "start" => time::Event::Start,
+            "wake" => time::Event::Wake,
+            "client" => time::Event::Client(self.value("message")?),
+            "message" => time::Event::Message {
+                from: self.get("from")?,
+                payload: self.value("message")?,
+            },
+            _ => return Err("not a recorded-time dispatch".into()),
+        };
+        Ok(time::Input {
+            input_id: self.get("input_id")?,
+            to: self.get("to")?,
+            observed_at: self.get("observed_at")?,
+            event,
+        })
+    }
+    pub(crate) fn effect(&self) -> Result<Effect> {
+        if self.why == "schedule" {
+            Ok(Effect::Schedule(time::Schedule {
+                deadline: self.get("deadline")?,
+            }))
+        } else {
+            self.desire().map(Effect::Protocol)
+        }
+    }
     pub fn desire(&self) -> Result<Desire> {
         match self.why.as_str() {
             "send" => Ok(Desire::Send {
@@ -178,7 +235,7 @@ impl Event {
         })
     }
     pub fn check_shape(&self, schema: u32) -> Result<()> {
-        if !matches!(schema, 1 | 2) {
+        if schema != 1 && !has_lives(schema) {
             return Err("unsupported tape schema".into());
         }
         let mut keys: Vec<&str> = match (self.what.as_str(), self.why.as_str()) {
@@ -193,13 +250,14 @@ impl Event {
                 "acceptors",
             ],
             ("advance", "tick") => vec![],
-            ("arm_crash", "completed_effects") if schema == 2 => {
+            ("interval", "open") if schema == time::SCHEMA => vec!["case_sha256"],
+            ("arm_crash", "completed_effects") if has_lives(schema) => {
                 vec!["node", "incarnation", "input_id", "completed_results"]
             }
-            ("spawn", "node") if schema == 2 => {
+            ("spawn", "node") if has_lives(schema) => {
                 vec!["node", "incarnation", "input_id", "abandoned_desires"]
             }
-            ("crash", "node") if schema == 2 => {
+            ("crash", "node") if has_lives(schema) => {
                 vec![
                     "node",
                     "incarnation",
@@ -208,7 +266,7 @@ impl Event {
                     "cut",
                 ]
             }
-            ("recover", "node") if schema == 2 => vec![
+            ("recover", "node") if has_lives(schema) => vec![
                 "node",
                 "incarnation",
                 "previous_incarnation",
@@ -225,7 +283,9 @@ impl Event {
             ("partition", "message") => vec!["from", "to", "until"],
             ("external", "client") | ("dispatch", "client") => vec!["input_id", "to", "message"],
             ("drop", "client") => vec!["input_id", "to", "message", "reason"],
-            ("dispatch", "tick") => vec!["input_id", "to"],
+            ("pause" | "resume", "node") if schema == time::SCHEMA => vec!["node", "incarnation"],
+            ("dispatch", "start" | "wake") if schema == time::SCHEMA => vec!["input_id", "to"],
+            ("dispatch", "tick") if schema != time::SCHEMA => vec!["input_id", "to"],
             ("arrive" | "dispatch" | "drop", "message") => {
                 let mut k = vec![
                     "message_id",
@@ -266,7 +326,14 @@ impl Event {
                 }
                 k
             }
-            ("deadlock", "no_progress") => vec!["ticks_since_progress"],
+            ("desire" | "attempt" | "result", "schedule") if schema == time::SCHEMA => {
+                let mut k = vec!["node", "parent_input_id", "desire_id", "deadline"];
+                if self.what == "result" {
+                    k.extend(["outcome", "reason"]);
+                }
+                k
+            }
+            ("deadlock", "no_progress") if schema != time::SCHEMA => vec!["ticks_since_progress"],
             ("finalize", "scenario") => vec!["reason", "account"],
             _ => {
                 return Err(format!(
@@ -275,7 +342,7 @@ impl Event {
                 ));
             }
         };
-        if schema == 2 {
+        if has_lives(schema) {
             if matches!(
                 self.what.as_str(),
                 "dispatch" | "desire" | "close" | "attempt" | "result"
@@ -293,6 +360,13 @@ impl Event {
             }
             if self.what == "result" && self.why == "commit" {
                 keys.push("classification");
+            }
+        }
+        if schema == time::SCHEMA {
+            match self.what.as_str() {
+                "spawn" | "recover" => keys.push("offset"),
+                "dispatch" => keys.push("observed_at"),
+                _ => (),
             }
         }
         keys.sort_unstable();

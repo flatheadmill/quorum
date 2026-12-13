@@ -1,4 +1,4 @@
-# Complete simulator tape — Replacement Without Borrowed Memory
+# Complete simulator tape — replacement and recorded time
 
 The simulator writes and flushes each complete JSONL row before projecting its
 world effect into memory. The file is authoritative; retained rows, per-node
@@ -66,6 +66,262 @@ external probe bundle. Missing probes are **incomplete**, not a passing
 adversarial review. Earlier `check-slice2`, `check-calm`, `check-paxos-account`
 and `check-duel` scripts describe their accepted historical revisions; they
 are not the replacement-contract evidence entry point.
+
+## Schema 3: recorded wake custody
+
+The first recorded-time inhabitant is a literal host fixture, not a new Raft
+or Multi-Paxos policy. The existing 48 scenarios still capture schema 2.
+
+```sh
+cargo build --locked
+target/debug/quorum capture wake-custody target/wake-custody.jsonl
+target/debug/quorum prefixes target/wake-custody.jsonl
+target/debug/quorum replay target/wake-custody.jsonl
+target/debug/quorum capture wake-cuts target/wake-cuts.jsonl
+target/debug/quorum prefixes target/wake-cuts.jsonl
+target/debug/quorum replay target/wake-cuts.jsonl
+cargo test --locked --test recorded_time --test schema_two
+```
+
+The world clock still advances by one synthetic tick. Both legacy
+`tick_interval` and `deadlock_threshold` must be zero. A global Tick dispatch
+or automatic no-progress judgment is invalid in this grammar. An idle run
+ends at its declared horizon; this says nothing about protocol progress.
+
+Use `Simulator::timed` with a `time::Node` factory. Construction is effect-free.
+Successful spawn or recovery records the local clock offset and owes an
+immediate Start. A prefix here is `awaiting_start`; only an arm targeting
+this Start can intervene. Use `spawn_with` or `recover_with` to set the offset
+and optional completed-result cut. Failed reconstruction records a null
+offset, consumes no incarnation and owes no Start. The incarnation and offset
+are host metadata, not arguments to the inhabitant.
+
+Each dispatch records `observed_at` in the recipient's local coordinate
+(synthetic tick plus the current life's offset, checked for overflow).
+`time::Input` exposes only input identity, recipient, observation and one
+event: Start, Wake, Client payload or Message with sender and payload.
+Message admission, ancestry and scheduling coordinates stay on the tape.
+In particular, a queued arrival is observed at dispatch, not at its earliest
+possible delivery time. Compare local observations only within a life.
+
+The old Context collects protocol desires as before. A returned
+`Some(Schedule { deadline })` is one final desire in the same answer.
+Its desire, attempt and result carry the local deadline: an integer to arm
+or replace, null to clear. Returning no Schedule preserves the registration.
+Only a fulfilled result changes it. A deadline at or behind the creating
+observation gives a refused `non_future_deadline` result and stops execution;
+no clamping. Counts, abandonment and cut boundaries include this last desire.
+No private timer name appears in the grammar.
+
+Pause and resume name a live incarnation between steps. Pause withholds both
+messages and wakes; messages stay unarrived in network custody. A paused
+client submission fails before allocating an input id. On the next advance
+after resume, the frozen ready messages drain in admission order before the
+world selects the still-due registrations in NodeId order. A superseding
+contact can thus prevent a Wake; a quiet late process gets one Wake at its
+actual local observation. Dispatch consumes the registration. Crash retires
+both pause and registration, **not** previously admitted envelopes.
+An envelope held past its delivery tick remains pending. Resume is not a
+dispatch: even an overdue registration owes no Wake between resume and
+the next advance. A client refused before admission leaves no tape row.
+
+The terminal account adds `time`: live clocks (life, offset, registration and
+pause), the owed Start, and the wakes eligible at the post-message selection
+boundary. A prefix awaiting an armed crash reports `awaiting_crash`.
+An arm names one global input id, not the next input for the named node.
+Another process can consume that id while the target is paused. Schema 3
+`inspect` then shows `overtaken_arm` beside the account. A missed arm still
+occupies the only slot (including for Start cuts); it neither fires later
+nor clears itself. Check the actual crash row for every required cut.
+The `finalized` tail alone does not certify a horizon or a successful cut:
+read the final row's reason and remaining account.
+
+Projection checks chronology and ancestry without executing the inhabitant.
+Strict replay reexecutes the recorded dispatches and checks protocol desires
+and scheduling publication before effects. It does not redraw delays or
+run the live scheduler. A cut can abandon a desire without any attempt or
+result to corroborate its contents. The legacy bridge must strictly
+replay **both** tapes as well as pair the abandoned ids and cut boundaries.
+Legacy protocol witnesses do not interpret this input contract.
+
+In `wake-custody`, node 0 starts at local 1000. Its first arm is replaced,
+cleared and replaced by two private duties. A quiet pause produces one
+Wake at 1008, servicing both. Noise then contact at tick 12 supersede a due
+registration without firing it. A later pause and crash leave a queued
+message for the replacement, which starts at local 22 and wakes at 26.
+
+In `wake-cuts`, a directed partition expires during a pause. At tick 6 the
+first released message triggers a cut before its Schedule; the second
+drops. A second paused life crashes with a message still held. At tick 10
+that message drops and a replacement completes both Start results before
+a cut: the Save survives, the registration does not. Both nodes wake at
+tick 14. At tick 16 the peer fails reconstruction and the owner's deliberately
+non-future deadline is refused. The prior registration remains at 18.
+The prefix after that result is `refused`; the final row records why.
+
+The fixture ignores input ids. Its relabeling test checks the translation
+plumbing, **not** equality-only use of a protocol token. A token test must
+rename input ids and typed incoming token fields together, invert the map
+on emitted tokens without rewriting user data, and distinguish equality
+from an ordering comparison on a stale grant after the next round opens.
+
+## Legacy policy bridge
+
+Run the same controller twice, once on schema 2 and once through the
+schema-3 adapter. Use a fresh output directory per pair:
+
+```sh
+cargo build --locked --offline
+target/debug/quorum bridge-capture calm target/bridge-calm
+target/debug/quorum bridge target/bridge-calm/old.jsonl target/bridge-calm/timed.jsonl
+target/debug/quorum bridge-capture raft-cut-sweep target/bridge-branch 1 0
+cargo test --locked --offline --test bridge --test schema_two
+```
+
+Both commands print the same comparison report. Capture creates a new
+directory only after both runs pass; comparison reads two existing files.
+The 48 schema-2 scenario names retain their ordinary capture behavior.
+The bridge supplements run the policy in the build:
+
+- `bridge-alignment` recovers at 4 and 9 with period three. The jittered
+  `bridge-raft-2`, `bridge-raft-5`, `bridge-paxos-2` and `bridge-paxos-5`
+  cut a Tick after two results and recover one step later.
+- `bridge-raft-zero` never wakes, even after reconstruction.
+  `bridge-leader-client` cuts after the leader saves a client entry but
+  before it sends the entry to its peer.
+- `bridge-refusal-1` and `bridge-refusal-3` deliberately configure disjoint
+  single-acceptor memberships. These are world refusal controls, not valid
+  consensus configurations. A second, conflicting claim ends a message
+  turn. Frozen Ticks not yet reached correspond to registrations due now.
+  None of the three policies issues Commit on Tick; a refused Tick is
+  outside the comparison.
+- `recover-62-timeout-50`, `recover-61-timeout-50` and
+  `recover-62-timeout-51` are the three historical Raft schedules.
+
+The adapter wraps the original node and configuration. Its Start sets
+the next strictly later multiple of the historical interval without
+running the protocol. Only Wake invokes the old Tick and appends a
+Schedule. An interval of zero produces neither. Only zero offsets are
+valid for this comparison; it does not assume production clocks align.
+The old deadlock threshold is preserved as metadata, not executed on
+schema 3. A pause, a legacy deadlock, an unfinished run or an unfired
+arm cannot establish correspondence. The three historical inhabitants
+use sender and payload, not network times or ancestry. In their old
+envelope type the missing fields are set to `u64::MAX`, never borrowed
+from the world. This is not an adapter for arbitrary third-party code.
+
+Both tapes must pass strict replay on the current implementation before
+comparison. A historical binary must replay its own evidence separately;
+link it to a new schema-2 capture by checking both build identities, every
+other header field and every subsequent byte. Diagnostic replay alone
+does not satisfy this requirement.
+
+In the report, `inputs[i]` and `desires[i]` give the new ids for old id
+`i`; `lines[i]` gives the one-based new line for old line `i+1`. The only
+gaps are validated Start turns and Schedule publications, listed by id.
+Message ids do not shift. Every other row pairs in order, including delay,
+arrival, drop, parent ids, local result, classification, failed recovery
+and final work. Neither side can have an unmatched protocol row. Never
+translate numbers inside a payload, record or chosen value.
+
+Map the target of **every** cut. A fresh Start between arming and dispatch
+can take an id that the old host would give to the intended input. Use
+relative positions only when the prefix guarantees the same intervening
+allocations; otherwise rehearse each host. Running identical commands
+does not by itself make a pair.
+
+For either cut sweep the optional arguments name an **old uncut baseline**
+input and a completed-result count. Rehearse both baselines to locate the
+new input, keeping the count fixed. `cuts` pairs the actual crash arms
+from the crash rows. Even a full old Tick cut ends the new life **before**
+the Schedule. The abandoned suffix then contains just that Schedule; a
+cut after its result has no old counterpart, even when both successors
+learn the same thing. The tests cover every old sweep boundary and the first
+election and reservation cuts. This checks host custody, not progress
+under a new protocol timing policy.
+
+## Schema 3: diagnostic progress judgments
+
+```sh
+cargo run --locked -- capture judge-omit-send target/omitted.jsonl
+cargo run --locked -- replay target/omitted.jsonl
+cargo run --locked -- progress target/omitted.jsonl
+```
+
+Strict replay checks custody; `progress` independently reads a projected
+tape. A successful command prints a report, **not** a passing verdict.
+Require both checks. Only declared `judge-*` cases are supported. These
+exercise the judge with historical Raft on the legacy adapter. Filters
+change actual outputs before the host sees them, never a recorded row.
+No result certifies a new timing policy or the native progress matrix.
+Schema 2 retains its distinct-slot no-progress observation, not a timeout
+on knowledge, a quiet network or a leader's inactivity.
+
+The declaration fixes the ordered bench controls, membership, live set,
+deadlines and any work before capture. A schema-3 bench `interval/open`
+row contains its SHA-256. It is optional for other tapes and allowed only
+once, between fully drained turns. The marker separates setup from later
+activity even within one tick. The reader checks the scenario configuration,
+marker and actual controls, including the order of equal-valued Clients.
+It does not locate the opening by searching for an eventual winner.
+Missing observations are not proof. Wrong configuration or digest is an
+error; a script that missed its controls cannot earn satisfaction.
+
+Read `quorum-progress/2` with one-based lines into the named source digest:
+
+- **Premises.** The host pass does not classify payloads. Check the live
+  majority, life continuity, declared pause, effective directed partitions
+  (including silent links), outside interference and service of published
+  deadlines. Projection already enforces Start, immediate dispatch and
+  serial drain. Before the marker, pending traffic into the set is due
+  once by s+D. Later live-set Send results through the horizon require
+  dispatch in 1..3, not just arrival. Unissued effects impose no delivery
+  obligation. A hold must still be in effect at an advance: a one-tick
+  hold between steps cannot withhold anything. Outside Send admission
+  into the set breaks silence even if held past the tail. Check the
+  observation tail through horizon+3, closed by a
+  later advance or a clean horizon finalization. No outcome earns tail credit.
+- **Acquisition.** Distinct durable votes, including the candidate's,
+  must trace through a request and a grant to the quorum-completing
+  dispatch in that life. A matching vote may predate the request turn;
+  a reply without a witnessed request parent gets no credit. The old
+  dialect starts candidacy on Wake. These rules do not parse PreVote.
+  Require the first serving Sends on that input,
+  no loss or supersession and per-target coverage through the horizon.
+  In these diagnostics the gap limit is five: a last Send at 12 covers
+  through 16, not 17. Drain cases explicitly require maintenance of an
+  authority already acquired before the opening.
+- **Knowledge.** Follow the declared external ordinal from its input
+  through the durable slot, term and typed value and actual replication.
+  Require fulfilled Commit results in the specified lives by the literal
+  bound. Keep late knowledge and knowledge despite a failed premise visible.
+  Mark earlier learning per target. If all targets already knew the work,
+  `setup.work` says `setup_not_reached` and knowledge is `already_known`,
+  not a satisfied progress claim. Acquisition is judged separately.
+- **Open work.** At the horizon list unknown targets for that occurrence
+  and outstanding current-authority attempts carrying its placement.
+  Do not count unrelated heartbeats, old epochs or equal values in
+  other slots. A pre-opening Send can still be current. A missed deadline
+  may leave no work open.
+
+The observations and conditional conclusions are separate. An established
+host with a missing outcome yields `violated`. A failed premise yields
+`no_conclusion`; an insufficient prefix yields `not_established`. A live
+member's refused effect inside the outcome window is a cited
+`stopped_by_inhabitant`, not a mere unfinished turn. A protocol reading
+error cites its first row and retains the host pass and readable prefix
+without certifying the outcome. A script mismatch can prevent credit,
+not excuse a witnessed omission under established host premises.
+Compare `judge-idle`, `judge-no-arm`, `judge-no-rearm`, `judge-no-first`,
+`judge-omit-send` and `judge-late-link`. Only the last has an actual
+delivery failure. `judge-no-vote` still dispatches positive replies,
+but they have no matching durable vote. `judge-duplicate` distinguishes
+two occurrences of x, and `judge-current` separates delivery in the tail
+from work still open at the horizon. Compare `judge-work` with
+`judge-no-commit` under identical bench controls, and `judge-healed`
+where all learning predates the marker. `judge-short-holds`,
+`judge-held-link` and `judge-outside-held` distinguish effective link
+failure from a fleeting hold and a non-silent outsider.
 
 ## Multi-Paxos Calm
 

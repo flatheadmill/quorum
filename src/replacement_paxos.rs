@@ -120,17 +120,6 @@ pub fn header(name: &str) -> Result<Header> {
     Ok(header)
 }
 
-fn world(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
-    let mut sim = Simulator::new(header(name)?, output, factory)?;
-    sim.spawn_all()?;
-    // Auxiliary native proposers wake only for the explicitly named probes.
-    if name != "paxos-cut-sweep" && name != "paxos-remote-max" {
-        sim.crash(NodeId(4))?;
-        sim.crash(NodeId(5))?;
-    }
-    Ok(sim)
-}
-
 fn advance(sim: &mut Simulator, horizon: u64) -> Result<()> {
     if !sim.run(horizon)? {
         return Err(format!(
@@ -235,8 +224,7 @@ fn repeated(sim: &mut Simulator) -> Result<()> {
     advance(sim, 10)
 }
 
-fn remote_max(output: Box<dyn Write>) -> Result<Simulator> {
-    let mut sim = Simulator::new(header("paxos-remote-max")?, output, factory)?;
+fn remote_max(mut sim: Simulator) -> Result<Simulator> {
     for node in [1, 2, 3] {
         sim.spawn(NodeId(node))?;
     }
@@ -252,13 +240,20 @@ fn remote_max(output: Box<dyn Write>) -> Result<Simulator> {
 }
 
 pub fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    play(name, Simulator::new(header(name)?, output, factory)?)
+}
+
+pub(crate) fn play(name: &str, mut sim: Simulator) -> Result<Simulator> {
     if name == "paxos-cut-sweep" {
-        return sweep_case(None, output);
+        return sweep(sim, None);
     }
     if name == "paxos-remote-max" {
-        return remote_max(output);
+        return remote_max(sim);
     }
-    let mut sim = world(name, output)?;
+    sim.spawn_all()?;
+    // Auxiliary native proposers wake only for the explicitly named probes.
+    sim.crash(NodeId(4))?;
+    sim.crash(NodeId(5))?;
     if let Some(completed) = cut(name, "paxos-promise-cut-") {
         durable_cut(&mut sim, false, completed)?;
     } else if let Some(completed) = cut(name, "paxos-accept-cut-") {
@@ -309,7 +304,17 @@ pub fn sweep_case(
     cut: Option<(NodeId, InputId, usize)>,
     output: Box<dyn Write>,
 ) -> Result<Simulator> {
-    let mut sim = world("paxos-cut-sweep", output)?;
+    sweep(
+        Simulator::new(header("paxos-cut-sweep")?, output, factory)?,
+        cut,
+    )
+}
+
+pub(crate) fn sweep(
+    mut sim: Simulator,
+    cut: Option<(NodeId, InputId, usize)>,
+) -> Result<Simulator> {
+    sim.spawn_all()?;
     if let Some((node, input, completed)) = cut {
         sim.arm_crash(node, input, completed)?;
     }

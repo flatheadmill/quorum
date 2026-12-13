@@ -1,8 +1,9 @@
 use crate::projection::{Projection, agreement_refusal, classify_claim};
-use crate::tape::{self, Event, Header, Recorder};
+use crate::tape::{self, Effect, Event, Header, Recorder, has_lives};
+use crate::time::{self, Clock, Start};
 use crate::{
-    Context, CrashArm, Desire, DesireId, Envelope, Incarnation, Input, InputId, MessageId, Node,
-    NodeFactory, NodeId, Result, Slot,
+    CrashArm, Desire, DesireId, Envelope, Incarnation, Input, InputId, MessageId, Node, NodeId,
+    Process, Result, Slot,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Serialize;
@@ -12,12 +13,15 @@ use std::{
     io::Write,
 };
 
+type Factory = dyn FnMut(&tape::NodeSpec, &[Value]) -> Result<Process>;
+
 pub struct Simulator {
     header: Header,
     recorder: Recorder,
-    nodes: BTreeMap<NodeId, Option<Box<dyn Node>>>,
+    nodes: BTreeMap<NodeId, Option<Process>>,
+    clocks: BTreeMap<NodeId, Clock>,
     incarnations: BTreeMap<NodeId, Incarnation>,
-    factory: Box<NodeFactory>,
+    factory: Box<Factory>,
     message_incarnations: BTreeMap<MessageId, Incarnation>,
     claim_incarnations: BTreeMap<NodeId, BTreeMap<Slot, Incarnation>>,
     crash_arm: Option<CrashArm>,
@@ -42,8 +46,34 @@ impl Simulator {
     pub fn new(
         header: Header,
         output: Box<dyn Write>,
-        factory: impl FnMut(&crate::tape::NodeSpec, &[Value]) -> Result<Box<dyn Node>> + 'static,
+        mut factory: impl FnMut(&tape::NodeSpec, &[Value]) -> Result<Box<dyn Node>> + 'static,
     ) -> Result<Self> {
+        if header.schema == time::SCHEMA {
+            return Err("recorded time requires a timed factory".into());
+        }
+        Self::build(
+            header,
+            output,
+            Box::new(move |spec, records| factory(spec, records).map(Process::Legacy)),
+        )
+    }
+
+    pub fn timed(
+        header: Header,
+        output: Box<dyn Write>,
+        mut factory: impl FnMut(&tape::NodeSpec, &[Value]) -> Result<Box<dyn time::Node>> + 'static,
+    ) -> Result<Self> {
+        if header.schema != time::SCHEMA {
+            return Err("timed factory requires recorded time".into());
+        }
+        Self::build(
+            header,
+            output,
+            Box::new(move |spec, records| factory(spec, records).map(Process::Timed)),
+        )
+    }
+
+    fn build(header: Header, output: Box<dyn Write>, factory: Box<Factory>) -> Result<Self> {
         let row = Event::new(
             0,
             "bench".into(),
@@ -60,7 +90,8 @@ impl Simulator {
             recorder,
             nodes: BTreeMap::new(),
             incarnations: BTreeMap::new(),
-            factory: Box::new(factory),
+            factory,
+            clocks: BTreeMap::new(),
             message_incarnations: BTreeMap::new(),
             claim_incarnations: BTreeMap::new(),
             crash_arm: None,
@@ -116,8 +147,8 @@ impl Simulator {
         completed_results: usize,
     ) -> Result<()> {
         self.running()?;
-        if self.header.schema != 2 || self.stepping {
-            return Err("crash arms require schema two and a completed step".into());
+        if !has_lives(self.header.schema) || self.stepping {
+            return Err("crash arms require incarnation custody and a completed step".into());
         }
         if self.crash_arm.is_some() || input_id.0 < self.next_input {
             return Err("crash arm is already pending or names a past input".into());
@@ -136,7 +167,7 @@ impl Simulator {
         Ok(())
     }
     fn stamp_process(&self, node: NodeId, fields: &mut Value) {
-        if self.header.schema == 2 {
+        if has_lives(self.header.schema) {
             fields["incarnation"] = json!(self.incarnations[&node]);
         }
     }
@@ -159,7 +190,25 @@ impl Simulator {
             .append(Event::new(self.tick, who, what, why, fields))
     }
     pub fn spawn(&mut self, node: NodeId) -> Result<()> {
+        self.spawn_with(node, Start::default())
+    }
+
+    fn check_start(&self, start: Start) -> Result<()> {
         self.running()?;
+        if self.header.schema != time::SCHEMA && (start.offset != 0 || start.cut.is_some()) {
+            return Err("Start controls require recorded time".into());
+        }
+        if start.cut.is_some() && self.crash_arm.is_some() {
+            return Err("crash arm already pending".into());
+        }
+        self.tick
+            .checked_add(start.offset)
+            .ok_or("local time overflow")?;
+        Ok(())
+    }
+
+    pub fn spawn_with(&mut self, node: NodeId, start: Start) -> Result<()> {
+        self.check_start(start)?;
         if self.stepping || self.nodes.contains_key(&node) {
             return Err("spawn requires an unused configured identity between steps".into());
         }
@@ -170,18 +219,33 @@ impl Simulator {
             .find(|spec| spec.node == node)
             .ok_or("spawn outside configured topology")?;
         let inhabitant = (self.factory)(spec, &[])?;
-        let fields = if self.header.schema == 2 {
+        let mut fields = if has_lives(self.header.schema) {
             json!({"node":node,"incarnation":Incarnation(0),"input_id":null,"abandoned_desires":[]})
         } else {
             json!({"node":node})
         };
+        if self.header.schema == time::SCHEMA {
+            fields["offset"] = json!(start.offset);
+        }
         self.record("bench".into(), "spawn", "node", fields)?;
         self.nodes.insert(node, Some(inhabitant));
         self.incarnations.insert(node, Incarnation(0));
         self.persistent.insert(node, Vec::new());
         self.chosen.insert(node, BTreeMap::new());
         self.claim_incarnations.insert(node, BTreeMap::new());
-        Ok(())
+        self.start(node, start)
+    }
+
+    fn start(&mut self, node: NodeId, start: Start) -> Result<()> {
+        if self.header.schema != time::SCHEMA {
+            return Ok(());
+        }
+        self.clocks
+            .insert(node, Clock::new(self.incarnations[&node], start.offset));
+        if let Some(count) = start.cut {
+            self.arm_crash(node, self.next_input_id(), count)?;
+        }
+        self.time_turn(node, "start")
     }
     pub fn spawn_all(&mut self) -> Result<()> {
         for index in 0..self.header.nodes.len() {
@@ -206,18 +270,23 @@ impl Simulator {
         let incarnation = self
             .live_incarnation(node)
             .ok_or("cannot crash absent or crashed node")?;
-        let fields = if self.header.schema == 2 {
+        let fields = if has_lives(self.header.schema) {
             json!({"node":node,"incarnation":incarnation,"input_id":input_id,"abandoned_desires":abandoned_desires,"cut":cut})
         } else {
             json!({"node":node})
         };
         self.record("bench".into(), "crash", "node", fields)?;
         self.nodes.get_mut(&node).unwrap().take();
+        self.clocks.remove(&node);
         Ok(())
     }
     pub fn recover(&mut self, node: NodeId) -> Result<()> {
-        self.running()?;
-        if self.header.schema != 2 {
+        self.recover_with(node, Start::default())
+    }
+
+    pub fn recover_with(&mut self, node: NodeId, start: Start) -> Result<()> {
+        self.check_start(start)?;
+        if !has_lives(self.header.schema) {
             return Err("retained-state recovery is historical only".into());
         }
         if self.stepping {
@@ -244,20 +313,72 @@ impl Simulator {
             Ok(_) => (next, "fulfilled", None),
             Err(error) => (previous, "failed", Some(error.as_str())),
         };
-        self.record("bench".into(), "recover", "node", json!({
+        let mut fields = json!({
             "node":node,"incarnation":incarnation,"previous_incarnation":previous,
             "model":"reconstructed","outcome":outcome,"reason":reason,
             "save_count":count,"save_prefix_sha256":prefix,"input_id":null,"abandoned_desires":[]
-        }))?;
+        });
+        if self.header.schema == time::SCHEMA {
+            fields["offset"] = json!(result.is_ok().then_some(start.offset));
+        }
+        self.record("bench".into(), "recover", "node", fields)?;
         match result {
             Ok(inhabitant) => {
                 self.nodes.insert(node, Some(inhabitant));
                 self.incarnations.insert(node, next);
-                Ok(())
+                self.start(node, start)
             }
             Err(error) => Err(error),
         }
     }
+    pub fn pause(&mut self, node: NodeId) -> Result<()> {
+        self.set_pause(node, true)
+    }
+
+    pub fn resume(&mut self, node: NodeId) -> Result<()> {
+        self.set_pause(node, false)
+    }
+
+    fn set_pause(&mut self, node: NodeId, paused: bool) -> Result<()> {
+        self.running()?;
+        let clock = self
+            .clocks
+            .get(&node)
+            .ok_or("pause requires a live timed process")?;
+        if self.stepping || clock.paused == paused {
+            return Err("invalid pause transition".into());
+        }
+        let what = if paused { "pause" } else { "resume" };
+        self.record(
+            "bench".into(),
+            what,
+            "node",
+            json!({"node":node,"incarnation":clock.incarnation}),
+        )?;
+        self.clocks.get_mut(&node).unwrap().paused = paused;
+        Ok(())
+    }
+
+    fn paused(&self, node: NodeId) -> bool {
+        self.clocks.get(&node).is_some_and(|clock| clock.paused)
+    }
+
+    /// Bind the opening boundary, not a protocol claim. Validate before
+    /// recording so a rejected marker changes neither the tape nor an id.
+    pub fn open_interval(&mut self, case_sha256: &str) -> Result<()> {
+        self.running()?;
+        let mut row = Event::new(
+            self.tick,
+            "bench".into(),
+            "interval",
+            "open",
+            json!({"case_sha256":case_sha256}),
+        );
+        row.seq = self.rows().len() as u64;
+        self.check_projection()?.apply(&row)?;
+        self.recorder.append(row)
+    }
+
     pub fn partition(&mut self, from: NodeId, to: NodeId, duration: u64) -> Result<()> {
         self.running()?;
         if from == to {
@@ -290,6 +411,9 @@ impl Simulator {
     }
     pub fn client_message<T: Serialize>(&mut self, to: NodeId, message: T) -> Result<()> {
         self.running()?;
+        if self.paused(to) {
+            return Err("client refused before admission to a paused process".into());
+        }
         let payload = serde_json::to_value(message).map_err(|e| e.to_string())?;
         let input = Input::Client {
             input_id: self.input_id(),
@@ -308,6 +432,9 @@ impl Simulator {
     pub fn step(&mut self) -> Result<bool> {
         self.running()?;
         let next = self.tick.checked_add(1).ok_or("clock overflow")?;
+        for clock in self.clocks.values() {
+            clock.observe(next)?;
+        }
         self.recorder.append(Event::new(
             next,
             "bench".into(),
@@ -333,7 +460,8 @@ impl Simulator {
             .pending
             .iter()
             .filter(|e| {
-                e.deliver_tick <= self.tick
+                !self.paused(e.to)
+                    && e.deliver_tick <= self.tick
                     && self
                         .partitions
                         .get(&(e.from, e.to))
@@ -349,7 +477,7 @@ impl Simulator {
                 .unwrap();
             let envelope = self.pending[index].clone();
             let mut fields = tape::envelope_fields(&envelope);
-            if self.header.schema == 2 {
+            if has_lives(self.header.schema) {
                 fields["from_incarnation"] = json!(self.message_incarnations[&id]);
             }
             if let Some(reason) = self.unavailable(envelope.to) {
@@ -357,7 +485,7 @@ impl Simulator {
                 self.record("bench".into(), "drop", "message", fields)?;
                 self.pending.remove(index);
             } else {
-                if self.header.schema == 2 {
+                if has_lives(self.header.schema) {
                     fields["to_incarnation"] = json!(self.incarnations[&envelope.to]);
                 }
                 self.record("bench".into(), "arrive", "message", fields)?;
@@ -376,6 +504,22 @@ impl Simulator {
             {
                 self.partitions.remove(&(envelope.from, envelope.to));
             }
+        }
+        if self.header.schema == time::SCHEMA {
+            // Only the registrations still due after the message turns count.
+            let due: Vec<_> = self
+                .clocks
+                .iter()
+                .filter(|(_, clock)| clock.due(self.tick))
+                .map(|(&node, clock)| (node, clock.incarnation))
+                .collect();
+            for (node, life) in due {
+                if self.live_incarnation(node) == Some(life) {
+                    self.time_turn(node, "wake")?;
+                }
+            }
+            self.stepping = false;
+            return Ok(true);
         }
         for (to, incarnation) in due_ticks {
             if self.live_incarnation(to) == Some(incarnation) {
@@ -416,32 +560,58 @@ impl Simulator {
         }
         Ok(true)
     }
+    fn time_turn(&mut self, node: NodeId, why: &'static str) -> Result<()> {
+        let id = self.input_id();
+        self.dispatch(node, id, why, json!({"to":node, "input_id":id}))
+    }
+
     fn deliver(&mut self, input: Input) -> Result<()> {
         let node = input.to();
         let input_id = input.input_id();
         let (why, mut fields) = tape::input_fields(&input);
-        self.stamp_process(node, &mut fields);
-        if self.header.schema == 2
+        if has_lives(self.header.schema)
             && let Input::Message { envelope, .. } = &input
         {
             fields["from_incarnation"] = json!(self.message_incarnations[&envelope.message_id]);
             fields["to_incarnation"] = json!(self.incarnations[&node]);
         }
+        self.dispatch(node, input_id, why, fields)
+    }
+
+    fn dispatch(
+        &mut self,
+        node: NodeId,
+        input_id: InputId,
+        why: &str,
+        mut fields: Value,
+    ) -> Result<()> {
+        self.stamp_process(node, &mut fields);
+        if let Some(clock) = self.clocks.get(&node) {
+            fields["observed_at"] = json!(clock.observe(self.tick)?);
+        }
         self.record(tape::actor(node), "dispatch", why, fields)?;
         self.turn_open = true;
-        if let Input::Message { envelope, .. } = &input {
-            self.arrived.remove(&envelope.message_id);
+        let row = self.recorder.rows().last().unwrap();
+        if why == "message" {
+            self.arrived.remove(&row.get::<MessageId>("message_id")?);
+        } else if why == "wake" {
+            self.clocks.get_mut(&node).unwrap().registration = None;
         }
-        let mut desires = Vec::new();
         // Context owns only this invocation's private answer. A panic here leaves
         // the committed dispatch and no close; even a caught panic cannot resume.
-        self.nodes
+        let (desires, schedule) = self
+            .nodes
             .get_mut(&node)
             .unwrap()
             .as_mut()
             .expect("dispatch requires a live process")
-            .receive(&mut Context::new(node, &mut desires), &input);
-        let result = self.answer_and_drain(node, input_id, desires);
+            .answer(row)?;
+        let effects = desires
+            .into_iter()
+            .map(Effect::Protocol)
+            .chain(schedule.map(Effect::Schedule))
+            .collect();
+        let result = self.answer_and_drain(node, input_id, effects);
         if result.is_ok() {
             self.turn_open = false;
         } else {
@@ -481,14 +651,14 @@ impl Simulator {
         &mut self,
         node: NodeId,
         input: InputId,
-        desires: Vec<Desire>,
+        desires: Vec<Effect>,
     ) -> Result<()> {
         let first_desire = self.next_desire;
         let count = desires.len();
         for desire in &desires {
             let id = DesireId(self.next_desire);
             self.next_desire += 1;
-            let (why, mut fields) = tape::desire_fields(node, input, id, desire);
+            let (why, mut fields) = desire.fields(node, input, id);
             self.stamp_process(node, &mut fields);
             self.record(tape::actor(node), "desire", why, fields)?;
         }
@@ -508,24 +678,30 @@ impl Simulator {
         }
         for (index, desire) in desires.into_iter().enumerate() {
             let id = DesireId(first_desire + index as u64);
-            let (why, mut fields) = tape::desire_fields(node, input, id, &desire);
+            let (why, mut fields) = desire.fields(node, input, id);
             self.stamp_process(node, &mut fields);
-            if matches!(desire, Desire::Send { .. }) {
+            if matches!(desire, Effect::Protocol(Desire::Send { .. })) {
                 fields["message_id"] = json!(MessageId(self.next_message));
                 self.next_message += 1;
-                if self.header.schema == 2 {
+                if has_lives(self.header.schema) {
                     fields["from_incarnation"] = json!(self.incarnations[&node]);
                 }
             }
             self.record("bench".into(), "attempt", why, fields.clone())?;
-            if matches!(desire, Desire::Send { .. }) {
+            if matches!(desire, Effect::Protocol(Desire::Send { .. })) {
                 self.message_incarnations.insert(
                     serde_json::from_value(fields["message_id"].clone()).unwrap(),
                     self.incarnations[&node],
                 );
             }
-            let refusal = if let Desire::Commit { slot, entry } = &desire {
-                if self.header.schema == 2 {
+            let refusal = if let Effect::Schedule(schedule) = &desire {
+                let now = self.clocks[&node].observe(self.tick)?;
+                schedule
+                    .deadline
+                    .filter(|&at| at <= now)
+                    .map(|_| "non_future_deadline".to_owned())
+            } else if let Effect::Protocol(Desire::Commit { slot, entry }) = &desire {
+                if has_lives(self.header.schema) {
                     let (classification, refusal) = classify_claim(
                         &self.chosen,
                         &self.claim_incarnations,
@@ -549,7 +725,7 @@ impl Simulator {
             });
             fields["reason"] = json!(refusal);
             let mut scheduled = None;
-            if let Desire::Send { to, message } = &desire {
+            if let Effect::Protocol(Desire::Send { to, message }) = &desire {
                 let delay = self.header.world.base_latency
                     + self.rng.gen_range(0..=self.header.world.jitter);
                 let deliver_tick = self
@@ -572,12 +748,22 @@ impl Simulator {
             // A committed result is authoritative before its in-memory index.
             self.record("bench".into(), "result", why, fields)?;
             if let Some(reason) = refusal {
-                return Err(format!("{reason}: node {} slot claim refused", node.0));
+                let action = if why == "schedule" {
+                    "wake registration"
+                } else {
+                    "slot claim"
+                };
+                return Err(format!("{reason}: node {} {action} refused", node.0));
             }
             match desire {
-                Desire::Send { .. } => self.pending.push(scheduled.unwrap()),
-                Desire::Save { record } => self.persistent.get_mut(&node).unwrap().push(record),
-                Desire::Commit { slot, entry } => {
+                Effect::Schedule(s) => {
+                    self.clocks.get_mut(&node).unwrap().registration = s.deadline
+                }
+                Effect::Protocol(Desire::Send { .. }) => self.pending.push(scheduled.unwrap()),
+                Effect::Protocol(Desire::Save { record }) => {
+                    self.persistent.get_mut(&node).unwrap().push(record)
+                }
+                Effect::Protocol(Desire::Commit { slot, entry }) => {
                     self.chosen.get_mut(&node).unwrap().insert(slot, entry);
                     self.claim_incarnations
                         .get_mut(&node)
@@ -594,6 +780,7 @@ impl Simulator {
     pub fn check_projection(&self) -> Result<Projection> {
         let p = Projection::from_rows(self.rows())?;
         if p.tick != self.tick
+            || p.clocks != self.clocks
             || p.persistent != self.persistent
             || p.chosen != self.chosen
             || p.pending != self.pending
