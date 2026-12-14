@@ -61,8 +61,11 @@ impl Cell {
     pub fn failover(&self) -> bool {
         self.family == "P.failover"
     }
+    pub fn churn(&self) -> bool {
+        self.family == "P.churn"
+    }
     fn colocated(&self) -> bool {
-        self.cold() || self.failover() || self.orphan()
+        self.cold() || self.failover() || self.orphan() || self.churn()
     }
     pub fn config(&self) -> Config {
         Config {
@@ -89,6 +92,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .lines()
         .chain(include_str!("colocated-b.jsonl").lines())
         .chain(include_str!("split-b.jsonl").lines())
+        .chain(include_str!("churn-b.jsonl").lines())
         .chain(include_str!("controls.jsonl").lines())
         .chain([EXTRA])
         .map(|row| {
@@ -219,14 +223,19 @@ fn dead_campaigner(w: &mut Simulator, c: &Cell) -> Result<u64> {
     Ok(w.tick())
 }
 
-pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
-    let c = cell(name)?;
-    let mut w = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
-    w.spawn_all()?;
+fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
     let old = NodeId(0);
-    let mut origin = 0;
+    if c.churn() {
+        w.spawn(old)?;
+        w.crash(old)?;
+        w.spawn(NodeId(2))?;
+        w.run(c.s)?;
+        w.spawn(NodeId(1))?;
+        return Ok(0);
+    }
+    w.spawn_all()?;
     if c.dead() {
-        origin = dead_campaigner(&mut w, c)?;
+        return dead_campaigner(w, c);
     } else if c.nack_first() {
         w.crash(NodeId(2))?;
         w.run(8)?;
@@ -234,7 +243,7 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
         w.run(11)?;
         w.recover(old)?;
     } else if c.cold() {
-        if name == AVAILABILITY {
+        if c.id == AVAILABILITY {
             w.crash(NodeId(1))?;
             w.crash(NodeId(2))?;
         }
@@ -242,7 +251,7 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
         w.run(c.script["crash"].as_u64().ok_or("missing crash tick")?)?;
         w.crash(old)?;
     } else if c.hidden() {
-        hidden(&mut w, c.hidden_two())?;
+        hidden(w, c.hidden_two())?;
     } else {
         w.run(40)?;
         if c.orphan() {
@@ -263,14 +272,29 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
             }
         }
     }
+    Ok(0)
+}
+
+pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    let c = cell(name)?;
+    let mut w = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
+    let origin = opening(&mut w, c)?;
     w.open_interval(&c.digest)?;
-    if c.script["pause"] == 0 {
-        // A cold rank-zero Start is due at 9. Keep the scripted pause
-        // even if a faulty process omits its registration.
-        w.run(8)?;
-        w.pause(old)?;
+    if let Some(n) = c.script["pause"].as_u64() {
+        // Pause the declared opportunity, even if testimony already
+        // superseded it. No search for a surviving Wake.
+        let fire = if n == 0 {
+            9
+        } else {
+            c.script["fires"][n as usize - 1]
+                .as_u64()
+                .ok_or("missing fire")?
+        };
+        let target = NodeId(n as i32);
+        w.run(fire - 1)?;
+        w.pause(target)?;
         w.step()?;
-        w.resume(old)?;
+        w.resume(target)?;
     }
     if name == QUEUE {
         for v in c.script["clients"].as_array().unwrap() {

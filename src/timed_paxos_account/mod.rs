@@ -57,17 +57,17 @@ pub(crate) struct Packet {
 pub(crate) struct Vote {
     request: MessageId,
     reply: MessageId,
-    request_send: Site,
-    reply_send: Site,
-    backing: Site,
-    dispatch: Site,
+    pub request_send: Site,
+    pub reply_send: Site,
+    pub backing: Site,
+    pub dispatch: Site,
 }
 #[derive(Serialize)]
 pub(crate) struct Epoch {
     pub ballot: Ballot,
     pub reservation: Site,
     pub ready: Site,
-    quorum: Vec<Vote>,
+    pub quorum: Vec<Vote>,
     pub beats: Vec<(NodeId, Site)>,
     pub preemption: Option<Site>,
     pub blocking: Option<Vec<Site>>,

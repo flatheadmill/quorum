@@ -5,6 +5,19 @@ use crate::paxos_time::wire::Message;
 use crate::tape::Event;
 
 fn controls(c: &Cell, s: u64) -> Vec<Value> {
+    if c.churn() {
+        let mut a = vec![
+            json!([0, "spawn", 0]),
+            json!([0, "crash", 0, null]),
+            json!([0, "spawn", 2]),
+            json!([s, "spawn", 1]),
+            json!([s, "interval"]),
+        ];
+        if let Some((n, start, end)) = churn::pause(c) {
+            a.extend([json!([start, "pause", n]), json!([end, "resume", n])]);
+        }
+        return a;
+    }
     let mut a: Vec<_> = c
         .members()
         .into_iter()
@@ -184,7 +197,7 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
         .collect();
     let promises: Vec<_> = f.promises.iter().filter(|(_, s)| s.line < marker).collect();
     let mut report = json!({"marker":marker,"control_lines":observed,"cuts":cuts,"earlier_reservations":old,"opening_promises":promises,"t0_boundary":w.boundary(t0)});
-    if c.cold() {
+    if c.cold() || c.churn() {
         // The final Start belongs to the opening, including for the
         // deliberately broken publisher. Producing an arm is not setup.
         let starts: Vec<_> = w.rows[..w.marker - 1]
@@ -198,7 +211,12 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
             || !w.opening.pending.is_empty()
             || !w.opening.arrived.is_empty()
         {
-            faults.push(json!({"kind":"cold_opening","line":marker}));
+            let kind = if c.churn() {
+                "staggered_opening"
+            } else {
+                "cold_opening"
+            };
+            faults.push(json!({"kind":kind,"line":marker}));
         }
         report["starts"] = json!(starts);
     } else if c.hidden() || c.nack_first() {

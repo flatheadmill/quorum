@@ -424,3 +424,142 @@ fn arrival_order_needs_same_acceptor_ancestry_and_no_second_anchor() {
     s.rows.insert(i, extra);
     assert_eq!(s.trace(&f)["status"], "missed");
 }
+
+#[test]
+fn a_staggered_race_needs_one_fresh_sustained_epoch_not_first_or_last_ready() {
+    let s = Sample::capture("P.churn.0072");
+    let mut f = s.evidence();
+    assert!(s.earns(&f));
+    // A duplicated candidate cannot be resolved by picking the first.
+    f.epochs.push(s.evidence().epochs.pop().unwrap());
+    assert!(!s.earns(&f));
+    f.epochs.pop();
+    // A higher reservation rules out the old epoch, but earns nothing
+    // of its own without distinct durable support and service.
+    let e = f.epochs.last().unwrap();
+    f.reservations.push((Ballot(2, NodeId(1)), e.reservation));
+    assert!(!s.earns(&f));
+    f.reservations.pop();
+    let e = f.epochs.last_mut().unwrap();
+    e.quorum[0] = e.quorum[1].clone();
+    assert!(!s.earns(&f));
+    let mut f = s.evidence();
+    f.promises.clear();
+    assert!(!s.earns(&f));
+}
+
+// The paired no-step-down adversary at the judge seam. Grant the
+// losing process a Ready site and testimony, not a winning certificate.
+#[test]
+fn blocking_a_lower_ballot_does_not_retire_a_second_owner() {
+    let s = Sample::capture("P.churn.0072");
+    let mut f = s.evidence();
+    let mut other = s.evidence().epochs.pop().unwrap();
+    let lower = NodeId(1);
+    (other.ballot, other.reservation) = *f
+        .reservations
+        .iter()
+        .find(|(_, s)| s.node == lower)
+        .unwrap();
+    other.ready.node = lower;
+    other.quorum.clear();
+    other.blocking = Some(
+        f.promises
+            .iter()
+            .filter(|(b, _)| *b > other.ballot)
+            .map(|(_, s)| *s)
+            .collect(),
+    );
+    for (peer, send) in &mut other.beats {
+        if *peer == lower {
+            *peer = NodeId(2);
+        }
+        send.node = lower;
+    }
+    let end = other.beats[2].1;
+    f.epochs.push(other);
+    let (r, winner) = authority(&s.window(), s.cell, &f);
+    assert!(winner.is_none());
+    assert_eq!(r["open_ready"].as_array().unwrap().len(), 2);
+    assert_eq!(r["candidates"][1]["eligible"], false);
+    for peer in r["candidates"][1]["service"].as_array().unwrap() {
+        assert_eq!(peer["ok"], true);
+    }
+    // An asserted step-down followed by fresh sends is no better.
+    f.epochs[1].preemption = Some(end);
+    assert!(!s.earns(&f));
+    f.epochs[1].beats.truncate(2);
+    for i in [1, 0] {
+        let (r, winner) = authority(&s.window(), s.cell, &f);
+        assert!(std::ptr::eq(winner.unwrap(), &f.epochs[1 - i]));
+        assert_eq!(r["open_ready"], json!([winner.unwrap().ready]));
+        assert_eq!(r["candidates"][i]["eligible"], false);
+        f.epochs.reverse();
+    }
+}
+
+#[test]
+fn a_completing_vote_alone_is_not_the_whole_quorum() {
+    let s = Sample::capture("P.churn.0072");
+    let mut f = s.evidence();
+    let e = f.epochs.last_mut().unwrap();
+    e.quorum.retain(|v| v.dispatch == e.ready);
+    assert_eq!(e.quorum.len(), 1);
+    assert!(!s.earns(&f));
+}
+
+#[test]
+fn no_ballot_jump_or_retransmission_in_the_healthy_race() {
+    let s = Sample::capture("P.churn.0072");
+    let mut f = s.evidence();
+    let launch = f
+        .reservations
+        .iter_mut()
+        .find(|(_, s)| s.node == NodeId(1))
+        .unwrap();
+    launch.0 = Ballot(2, NodeId(1));
+    assert_eq!(s.trace(&f)["status"], "missed");
+    let mut f = s.evidence();
+    f.retries.push(f.epochs[0].reservation);
+    assert_eq!(s.trace(&f)["status"], "missed");
+}
+
+#[test]
+fn the_opening_arm_and_its_supersession_need_independent_witnesses() {
+    let mut s = Sample::capture("P.churn.0080");
+    let mut f = s.evidence();
+    assert_eq!(s.trace(&f)["status"], "met");
+    let first = s.trace(&f)["contenders"][0]["deliveries"][0]["dispatch"]
+        .as_u64()
+        .unwrap();
+    let p = f
+        .packets
+        .values_mut()
+        .find(|p| p.delivered.is_some_and(|d| d.line == first))
+        .unwrap();
+    p.backing = None;
+    assert_eq!(s.trace(&f)["status"], "missed");
+    let f = s.evidence();
+    s.opening.clocks.get_mut(&NodeId(1)).unwrap().registration = None;
+    assert_eq!(s.trace(&f)["status"], "missed");
+    let mut s = Sample::capture("P.churn.0008");
+    let mut f = s.evidence();
+    // One honest launch plus a supposed reservation by the contender
+    // whose arm was replaced, not a duplicate by the launcher.
+    let site = f
+        .promises
+        .iter()
+        .find(|(_, p)| p.node == NodeId(1))
+        .unwrap()
+        .1;
+    f.reservations.push((Ballot(1, NodeId(1)), site));
+    assert_eq!(s.trace(&f)["contenders"][0]["action"], "unwitnessed");
+    assert_eq!(s.trace(&f)["status"], "missed");
+    let mut f = s.evidence();
+    f.reservations.push(f.reservations[0]);
+    assert_eq!(s.trace(&f)["status"], "missed");
+    // Even if its arm had already changed, move the pause: wrong setup.
+    let f = s.evidence();
+    s.rows.iter_mut().find(|r| r.what == "pause").unwrap().when += 1;
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}

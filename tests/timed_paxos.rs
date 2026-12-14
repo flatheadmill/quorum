@@ -412,3 +412,95 @@ fn the_nack_dispatch_not_the_announcement_spends_grace() {
     assert_eq!(arm.fields["deadline"], 42);
     assert_eq!(r["acquisition"]["by"], 27);
 }
+
+#[test]
+fn churn_declarations_bind_original_fires_without_naming_a_winner() {
+    let mut count = 0;
+    for row in include_str!("../src/paxos_time/churn-b.jsonl").lines() {
+        let c: serde_json::Value = serde_json::from_str(row).unwrap();
+        let id = format!("P.churn.{count:04}");
+        let s = 14 - count / 24;
+        let pause = [None, Some(1), Some(2)][(count / 8) % 3];
+        let f1 = s + 20;
+        assert_eq!(c["id"], id);
+        assert_eq!(c["s"], s);
+        assert_eq!(c["t0"], s);
+        assert_eq!(
+            c["script"],
+            json!({"expect_group":"all-serve","fires":[f1,31],"pause":pause})
+        );
+        assert_eq!(c["expect"]["acquisition"], f1.max(31) + 7);
+        let h = scenarios::header(&id).unwrap();
+        assert_eq!(
+            json!([h.world.base_latency, h.world.jitter, h.seed]),
+            c["network"]
+        );
+        assert_eq!(h.nodes.len(), 3);
+        for n in h.nodes {
+            for role in ["acceptors", "proposers", "learners"] {
+                assert_eq!(n.config[role], json!([0, 1, 2]));
+            }
+        }
+        count += 1;
+    }
+    assert_eq!(count, 168);
+}
+
+#[test]
+fn a_pause_is_not_a_launch_or_an_entitlement_to_a_late_wake() {
+    for (id, due, heard) in [("P.churn.0008", 34, 32), ("P.churn.0080", 31, 32)] {
+        let t = capture(id);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["verdict"], "satisfied");
+        let p = &r["premises"]["pause_lines"];
+        let at = |v: &serde_json::Value| &t.rows[v.as_u64().unwrap() as usize - 1];
+        assert_eq!(at(&p[0]).when, due - 1);
+        assert_eq!(at(&p[1]).when, due);
+        let x = &r["trace"]["contenders"][0];
+        assert_eq!(x["due"], due);
+        assert_eq!(x["selection"], due + 1);
+        assert_eq!(x["action"], "superseded");
+        assert!(x["wake"].is_null());
+        assert_eq!(x["reservations"], json!([]));
+        let arrivals = &x["deliveries"];
+        assert_eq!(arrivals[0]["when"], heard);
+        assert_eq!(arrivals[0]["message"]["type"], "announce");
+        assert_eq!(at(&arrivals[0]["schedule"]).fields["deadline"], heard + 20);
+        assert_eq!(arrivals[1]["message"]["type"], "prepare");
+        assert!(arrivals[1]["schedule"].is_null());
+        if due == 34 {
+            assert_eq!(arrivals[2]["message"]["type"], "heartbeat");
+            assert_eq!(arrivals[2]["when"], 35);
+            assert_eq!(arrivals[2]["deadline"], 55);
+        }
+    }
+}
+
+#[test]
+fn the_same_deadlines_can_produce_two_launches_or_either_owner() {
+    for (id, launches, owner) in [
+        ("P.churn.0072", 2, 2),
+        ("P.churn.0080", 1, 2),
+        ("P.churn.0088", 1, 1),
+    ] {
+        let t = capture(id);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["verdict"], "satisfied");
+        assert_eq!(r["case"]["script"]["fires"], json!([31, 31]));
+        assert_eq!(r["acquisition"]["by"], 38);
+        assert_eq!(r["acquisition"]["winner"]["node"], owner);
+        assert_eq!(
+            r["trace"]["reservations"].as_array().unwrap().len(),
+            launches
+        );
+        assert_eq!(
+            r["trace"]["local_preemptions"].as_array().unwrap().len(),
+            launches - 1
+        );
+        let end = t.rows.partition_point(|r| r.when <= 150);
+        let prefix = Tape::read(&tape::encode(&t.rows[..end])).unwrap();
+        let early = progress::examine(&prefix).unwrap();
+        assert_eq!(early["verdict"], "not_established");
+        assert!(early["acquisition"]["winner"].is_null());
+    }
+}

@@ -55,8 +55,7 @@ The current reproducible evidence command takes the independently sealed
 compatibility oracle, not a freshly generated answer key:
 
 ```sh
-CARGO_HOME=/private/tmp/quorum-slice2-cargo \
-  bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY_ORACLE"
+bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY_ORACLE"
 ```
 
 It replaces only `target/replacement-evidence/`, retains a full transcript,
@@ -455,8 +454,8 @@ cargo run --locked -- paxos-account target/duel-inclusion.jsonl --json
 ```
 
 The replacement evidence command consumes the sealed accepted-base corpus.
-The earlier Duel commission remains immutable historical provenance at
-Athenaeum-relative path `projects/quorum/stacks/duel-commission-e5a1518f.md`,
+The earlier Duel commission remains immutable historical provenance:
+`duel-commission-e5a1518f.md`,
 SHA-256 `e5a1518ff5f24b01dabe46520cf326256a75c0aeaafd6a38212a34e54f6d78fa`.
 No retained input or answer key is refreshed.
 
@@ -527,8 +526,8 @@ New-contract reports declare `multi-paxos-account/2` and
 
 ### External probe bundle
 
-The optional directory contains `probes.json`, exact probe sources and the
-Quorum/buddy independent rerun receipts. The manifest's `implementation`
+The optional directory contains `probes.json`, exact probe sources and
+independent rerun receipts. The manifest's `implementation`
 must equal the fixed candidate's captured build identity. Its `probes` array
 contains exactly one `raft` and one `multi-paxos` entry. Each entry names:
 
@@ -543,7 +542,7 @@ the probe in its retained directory, and requires byte-identical stdout.
 It supplies `QUORUM_REPO`, `QUORUM_BINARY` and `QUORUM_EVIDENCE_DIR`; Cargo's
 cache remains an ordinary build dependency, not protocol input. Both outputs
 and exit status are retained. Receipt reproduction is evidence, not acceptance;
-Quorum and buddies still judge the result.
+reviewers still judge the result.
 
 ## Schema 2: replacement without borrowed memory
 

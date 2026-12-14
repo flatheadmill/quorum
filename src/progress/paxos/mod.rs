@@ -1,5 +1,6 @@
 //! Independent bounded claims over the timed Paxos ledger. A declared
 //! winner is a trace assertion, never an eligibility predicate.
+mod churn;
 mod controls;
 mod setup;
 mod split;
@@ -42,7 +43,11 @@ fn contract(c: &Cell) -> Case {
         drain: c.drain,
         members,
         live,
-        pause: (c.script["pause"] == 0).then_some((NodeId(0), 8, 9)),
+        pause: if c.churn() {
+            churn::pause(c)
+        } else {
+            (c.script["pause"] == 0).then_some((NodeId(0), 8, 9))
+        },
         link: 3,
         wake_lateness: 1,
         tail: c.tail,
@@ -94,28 +99,51 @@ fn coverage(e: &Epoch, c: &Cell, end: u64) -> (bool, Value) {
     (all, json!(peers))
 }
 fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch>) {
-    let mut winner = None;
+    let mut sustained = Vec::new();
+    let mut open_ready = Vec::new();
     let mut candidates = Vec::new();
     for e in f.epochs.iter().filter(|e| e.ready.line > w.marker as u64) {
+        // Count all locally open epochs before filtering for eligibility.
+        // Otherwise the highest ballot would be unique by construction.
+        if c.churn() && !churn::retired(e) {
+            open_ready.push(e.ready);
+        }
         let (serving, peers) = coverage(e, c, w.case.horizon);
-        let eligible = live(w, e.ready)
+        let mut eligible = live(w, e.ready)
             && e.reservation.life == e.ready.life
             && e.reservation.line > w.marker as u64
             && c.config().proposers.contains(&e.ready.node);
         let lost = e.preemption.is_some() || e.blocking.is_some() || e.death.is_some();
         let timely = e.ready.when <= w.case.acquire_by;
-        let continuous = serving && !lost;
-        if eligible
-            && continuous
-            && timely
-            && winner.is_none()
-            && f.fault.is_none()
-            && w.boundary(w.case.horizon).is_some()
-        {
-            winner = Some(e);
+        let mut continuous = serving && !lost;
+        let mut candidate = json!({"epoch":e,"timely":timely,"service":peers});
+        if c.churn() {
+            let fresh = churn::fresh_quorum(w, f, e);
+            let higher = f.reservations.iter().find(|(b, _)| *b > e.ballot);
+            eligible &= fresh && !lost && higher.is_none();
+            continuous &= higher.is_none();
+            candidate["fresh_quorum"] = json!(fresh);
+            candidate["superseding"] = json!(higher);
         }
-        candidates.push(json!({"epoch":e,"eligible":eligible,"timely":timely,"continuous":continuous,"service":peers}));
+        if eligible && continuous {
+            sustained.push(e);
+        }
+        candidate["eligible"] = json!(eligible);
+        candidate["continuous"] = json!(continuous);
+        candidates.push(candidate);
     }
+    // Uniqueness is about service through the horizon, not which Ready
+    // appeared first. A later rival cannot be ignored by the deadline.
+    let winner = match sustained.as_slice() {
+        [e] if e.ready.when <= w.case.acquire_by
+            && (!c.churn() || open_ready.len() == 1)
+            && f.fault.is_none()
+            && w.boundary(w.case.horizon).is_some() =>
+        {
+            Some(*e)
+        }
+        _ => None,
+    };
     let observation = if winner.is_some() {
         "met"
     } else if w.boundary(w.case.horizon).is_none() {
@@ -123,11 +151,12 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
     } else {
         "missed"
     };
-    (
-        json!({"observation":observation,"candidates":candidates,"winner":winner.map(|e|e.ready),"ballot":winner.map(|e|e.ballot),
-        "by":w.case.acquire_by,"deadline_boundary":w.boundary(w.case.acquire_by),"horizon_boundary":w.boundary(w.case.horizon)}),
-        winner,
-    )
+    let mut report = json!({"observation":observation,"candidates":candidates,"winner":winner.map(|e|e.ready),"ballot":winner.map(|e|e.ballot),
+        "by":w.case.acquire_by,"deadline_boundary":w.boundary(w.case.acquire_by),"horizon_boundary":w.boundary(w.case.horizon)});
+    if c.churn() {
+        report["open_ready"] = json!(open_ready);
+    }
+    (report, winner)
 }
 fn work(w: &Window, c: &Cell, f: &Facts) -> (Value, Value) {
     let by = c.expect["knowledge"].as_u64();
@@ -222,6 +251,9 @@ fn work(w: &Window, c: &Cell, f: &Facts) -> (Value, Value) {
 }
 
 fn trace(w: &Window, c: &Cell, f: &Facts, winner: Option<&Epoch>) -> Value {
+    if c.churn() {
+        return churn::trace(w, c, f, winner);
+    }
     if c.control() {
         return controls::trace(w, c, f);
     }

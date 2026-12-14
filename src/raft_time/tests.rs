@@ -516,8 +516,8 @@ fn invalid_frames_cannot_poison_a_term_or_delay_a_wake() {
     assert_eq!(poll(&out[0]).prospective, 1);
 }
 
-// Adapted from quorum-fable's transition probes. These are literal answers,
-// not claims that the frozen timing families reach these states.
+// These transition probes check literal answers, not claims that the
+// frozen timing families reach these states.
 const EMPTY: Position = Position { term: 0, index: -1 };
 
 fn real_request(candidate: i32, term: u64, last: Position) -> Event {
