@@ -70,16 +70,23 @@ fn run() -> Result<()> {
                 print!("{}", paxos_account::human(&report));
             }
         }
-        "inspect" | "replay" | "diagnose" | "vote" | "prefixes" | "progress" => {
+        "inspect"
+        | "replay"
+        | "diagnose"
+        | "vote"
+        | "prefixes"
+        | "progress"
+        | "timed-paxos-account" => {
             if args.len() != 2 {
                 return Err(
-                    "usage: quorum <inspect|replay|diagnose|vote|prefixes|progress> <tape.jsonl>"
+                    "usage: quorum <inspect|replay|diagnose|vote|prefixes|progress|timed-paxos-account> <tape.jsonl>"
                         .into(),
                 );
             }
             let bytes = fs::read(&args[1]).map_err(|e| e.to_string())?;
             let tape = Tape::read(&bytes)?;
             let report = match args[0].as_str() {
+                "timed-paxos-account" => quorum::timed_paxos_account::examine(&tape)?,
                 "progress" => progress::examine(&tape)?,
                 "inspect" => {
                     json!({"source_sha256":tape.sha256,"projection":tape.projection.summary()})
@@ -122,7 +129,7 @@ fn run() -> Result<()> {
         }
         _ => {
             return Err(
-                "usage: quorum <scenario>|scenarios|capture|bridge-capture|bridge|inspect|replay|diagnose|vote|prefixes|progress|paxos-account".into(),
+                "usage: quorum <scenario>|scenarios|capture|bridge-capture|bridge|inspect|replay|diagnose|vote|prefixes|progress|timed-paxos-account|paxos-account".into(),
             );
         }
     }

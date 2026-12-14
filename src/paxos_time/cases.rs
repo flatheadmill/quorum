@@ -1,0 +1,283 @@
+//! The revision B rows are literal, including the marker hash domain.
+//! The queue discriminator and controls are separate, never matrix credit.
+use super::{policy::Paxos, wire::Config};
+use crate::{
+    NodeId, Result, Simulator, Slot, scenarios,
+    tape::{self, Header, NodeSpec, WorldConfig},
+    time,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::sync::LazyLock;
+
+pub(crate) const ALGORITHM: &str = "multi-paxos-time/1";
+pub(crate) const AVAILABILITY: &str = "P.availability";
+pub(crate) const BROKEN_START: &str = "P.broken-start";
+pub(crate) const QUEUE: &str = "P.queue";
+const EXTRA: &str = r#"{"D":3,"expect":{"acquisition":71,"knowledge":80,"open_work":"none","premise":"established"},"family":"P.queue","horizon":172,"id":"P.queue","network":[1,0,7],"s":41,"script":{"clients":["x3","y","x3"],"owner":1},"t0":44,"tail":3}"#;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Cell {
+    pub id: String,
+    pub family: String,
+    pub s: u64,
+    pub t0: u64,
+    #[serde(rename = "D")]
+    pub drain: u64,
+    pub horizon: u64,
+    pub tail: u64,
+    pub network: [u64; 3],
+    pub script: Value,
+    pub expect: Value,
+    #[serde(skip)]
+    pub digest: String,
+}
+impl Cell {
+    pub fn orphan(&self) -> bool {
+        self.family == "P.orphan"
+    }
+    pub fn hidden(&self) -> bool {
+        matches!(self.family.as_str(), "P.hidden-one" | "P.hidden-two")
+    }
+    pub fn hidden_two(&self) -> bool {
+        self.family == "P.hidden-two"
+    }
+    pub fn dead(&self) -> bool {
+        self.family == "P.dead-campaigner"
+    }
+    pub fn nack_first(&self) -> bool {
+        self.family == "P.nack-first"
+    }
+    pub fn sparse(&self) -> bool {
+        matches!(self.family.as_str(), "P.sparse" | QUEUE)
+    }
+    pub fn control(&self) -> bool {
+        matches!(self.family.as_str(), AVAILABILITY | BROKEN_START)
+    }
+    pub fn cold(&self) -> bool {
+        self.family == "P.cold" || self.control()
+    }
+    pub fn failover(&self) -> bool {
+        self.family == "P.failover"
+    }
+    fn colocated(&self) -> bool {
+        self.cold() || self.failover() || self.orphan()
+    }
+    pub fn config(&self) -> Config {
+        Config {
+            case: self.id.clone(),
+            initial_round: 1,
+            from_slot: Slot(0),
+            proposers: (0..3).map(NodeId).collect(),
+            learners: (0..if self.hidden() { 2 } else { 3 }).map(NodeId).collect(),
+            acceptors: if self.colocated() {
+                (0..3).map(NodeId).collect()
+            } else {
+                (3..6).map(NodeId).collect()
+            },
+        }
+    }
+    pub fn members(&self) -> Vec<NodeId> {
+        (0..if self.colocated() { 3 } else { 6 })
+            .map(NodeId)
+            .collect()
+    }
+}
+static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
+    include_str!("first-b.jsonl")
+        .lines()
+        .chain(include_str!("colocated-b.jsonl").lines())
+        .chain(include_str!("split-b.jsonl").lines())
+        .chain(include_str!("controls.jsonl").lines())
+        .chain([EXTRA])
+        .map(|row| {
+            let mut c: Cell = serde_json::from_str(row).expect("frozen cell");
+            c.digest = tape::hash(row.as_bytes());
+            c
+        })
+        .collect()
+});
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    CELLS.iter().map(|c| c.id.as_str())
+}
+pub(crate) fn cell(name: &str) -> Result<&'static Cell> {
+    CELLS
+        .iter()
+        .find(|c| c.id == name)
+        .ok_or_else(|| format!("unsupported timed Multi-Paxos case {name}"))
+}
+pub(crate) fn header(name: &str) -> Result<Header> {
+    let c = cell(name)?;
+    let cfg = c.config();
+    let specs = c
+        .members()
+        .into_iter()
+        .map(|node| NodeSpec {
+            node,
+            algorithm: ALGORITHM.into(),
+            config: json!(cfg),
+        })
+        .collect();
+    let [base_latency, jitter, seed] = c.network;
+    let mut h = Header::new(
+        name,
+        seed,
+        WorldConfig {
+            base_latency,
+            jitter,
+            tick_interval: 0,
+            deadlock_threshold: 0,
+        },
+        specs,
+        cfg.acceptors,
+    );
+    h.schema = time::SCHEMA;
+    Ok(h)
+}
+pub(crate) fn construct(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::Node>> {
+    let cfg = Config::deserialize(&spec.config).map_err(|e| e.to_string())?;
+    let c = cell(&cfg.case)?;
+    if !c.members().contains(&spec.node) || spec.config != json!(c.config()) {
+        return Err("timed Paxos configuration mismatch".into());
+    }
+    let node = Paxos::restore(spec.node, cfg, records)?;
+    if c.id == BROKEN_START {
+        return Ok(Box::new(BrokenStart(node)));
+    }
+    Ok(Box::new(node))
+}
+
+// A separately named defective inhabitant, not a scheduler fault. Strict
+// replay sees the same missing effects. The account still requires them.
+struct BrokenStart(Paxos);
+impl time::Node for BrokenStart {
+    fn receive(&mut self, ctx: &mut crate::Context, input: &time::Input) -> Option<time::Schedule> {
+        let schedule = self.0.receive(ctx, input);
+        if matches!(input.event, time::Event::Start) {
+            None
+        } else {
+            schedule
+        }
+    }
+}
+// Literal hidden prefix. Each unexposed attempt ends at the reservation;
+// kept attempts expose one acceptor, then drain for two advances.
+fn hidden(w: &mut Simulator, two: bool) -> Result<()> {
+    let others = [0, 1, 3, 4, 5].map(NodeId);
+    for n in others {
+        w.crash(n)?;
+    }
+    let owner = NodeId(2);
+    for attempt in 1..=if two { 7 } else { 5 } {
+        if attempt > 1 {
+            w.recover(owner)?;
+        }
+        let keep = match attempt {
+            5 if two => Some(NodeId(4)),
+            5 | 7 => Some(NodeId(5)),
+            _ => None,
+        };
+        if let Some(n) = keep {
+            w.recover(n)?;
+        }
+        w.run(w.tick() + 30)?;
+        if keep.is_none() {
+            w.arm_crash(owner, w.next_input_id(), 1)?;
+        }
+        w.step()?;
+        if let Some(n) = keep {
+            w.crash(owner)?;
+            w.run(w.tick() + 2)?;
+            w.crash(n)?;
+        }
+    }
+    for n in others {
+        w.recover(n)?;
+    }
+    Ok(())
+}
+
+// By 43 old traffic has drained. Locate the next Wake by the published
+// registration alone, not by searching future answers or a winning suffix.
+fn dead_campaigner(w: &mut Simulator, c: &Cell) -> Result<u64> {
+    let n = NodeId(1);
+    w.run(40)?;
+    w.crash(NodeId(0))?;
+    w.run(43)?;
+    let projection = w.check_projection()?;
+    let clock = projection.clocks.get(&n).ok_or("no campaigner at 43")?;
+    let due = clock
+        .registration
+        .and_then(|t| t.0.checked_sub(clock.offset))
+        .filter(|t| (53..=63).contains(t))
+        .ok_or("no campaigner Wake in [53,63]")?;
+    w.run(due - 1)?;
+    let count = c.script["cut"].as_u64().ok_or("missing campaign cut")? as usize;
+    w.arm_crash(n, w.next_input_id(), count)?;
+    w.step()?;
+    Ok(w.tick())
+}
+
+pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    let c = cell(name)?;
+    let mut w = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
+    w.spawn_all()?;
+    let old = NodeId(0);
+    let mut origin = 0;
+    if c.dead() {
+        origin = dead_campaigner(&mut w, c)?;
+    } else if c.nack_first() {
+        w.crash(NodeId(2))?;
+        w.run(8)?;
+        w.arm_crash(old, w.next_input_id(), 1)?;
+        w.run(11)?;
+        w.recover(old)?;
+    } else if c.cold() {
+        if name == AVAILABILITY {
+            w.crash(NodeId(1))?;
+            w.crash(NodeId(2))?;
+        }
+    } else if c.failover() {
+        w.run(c.script["crash"].as_u64().ok_or("missing crash tick")?)?;
+        w.crash(old)?;
+    } else if c.hidden() {
+        hidden(&mut w, c.hidden_two())?;
+    } else {
+        w.run(40)?;
+        if c.orphan() {
+            w.arm_crash(old, w.next_input_id(), 3)?;
+            w.client_message(old, json!({"type":"propose","value":"v"}))?;
+        } else {
+            for n in c.config().acceptors {
+                w.crash(n)?;
+            }
+            for v in ["x0", "x1", "x2"] {
+                w.client_message(old, json!({"type":"propose","value":v}))?;
+            }
+            w.run(41)?;
+            w.client_message(old, json!({"type":"propose","value":"x3"}))?;
+            w.crash(old)?;
+            for n in c.config().acceptors {
+                w.recover(n)?;
+            }
+        }
+    }
+    w.open_interval(&c.digest)?;
+    if c.script["pause"] == 0 {
+        // A cold rank-zero Start is due at 9. Keep the scripted pause
+        // even if a faulty process omits its registration.
+        w.run(8)?;
+        w.pause(old)?;
+        w.step()?;
+        w.resume(old)?;
+    }
+    if name == QUEUE {
+        for v in c.script["clients"].as_array().unwrap() {
+            w.client_message(NodeId(1), json!({"type":"propose","value":v}))?;
+        }
+    }
+    w.run(origin + c.horizon + c.tail)?;
+    w.finalize("horizon")?;
+    Ok(w)
+}

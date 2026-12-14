@@ -1,0 +1,2 @@
+{"D":0,"expect":{"acquisition":null,"knowledge":null,"open_work":"none","premise":"failed"},"family":"P.availability","horizon":128,"id":"P.availability","network":[1,0,7],"s":0,"script":{"crash":[1,2]},"t0":0,"tail":3}
+{"D":0,"expect":{"acquisition":16,"knowledge":null,"open_work":"none","premise":"established"},"family":"P.broken-start","horizon":128,"id":"P.broken-start","network":[1,0,7],"s":0,"script":{"suppress":"proposer_start_arms"},"t0":0,"tail":3}

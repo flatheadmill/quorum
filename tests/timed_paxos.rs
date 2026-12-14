@@ -1,0 +1,414 @@
+//! First-slice integration gates. The negative cases below are projection
+//! adversaries, not additional runs in the calibration denominator.
+use quorum::{
+    progress,
+    projection::Tape,
+    replay::{self, Mode},
+    scenarios, tape, timed_paxos_account,
+};
+use serde_json::json;
+use std::io;
+
+const ORPHAN: &str = "P.orphan.0000";
+const HIDDEN: &str = "P.hidden-one.0000";
+const SPARSE: &str = "P.sparse.0000";
+fn capture(name: &str) -> Tape {
+    let w = scenarios::capture(name, Box::new(io::sink())).unwrap();
+    w.check_projection().unwrap();
+    Tape::read(&tape::encode(w.rows())).unwrap()
+}
+
+#[test]
+fn the_three_frozen_boundaries_and_one_non_credit_queue() {
+    for name in [ORPHAN, SPARSE, HIDDEN, "P.queue"] {
+        let t = capture(name);
+        let replay = replay::timed(&t, Mode::Strict, scenarios::timed_factory).unwrap();
+        assert_eq!(replay.uncertified_answers, 0);
+        assert_eq!(replay.tail, "finalized");
+        let a = timed_paxos_account::examine(&t).unwrap();
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(a["facts"]["fault"], json!(null));
+        assert_eq!(
+            r["scope"],
+            if name == "P.queue" {
+                "non_credit"
+            } else {
+                "matrix"
+            }
+        );
+        assert_eq!(r["premises"]["status"], "established");
+        assert_eq!(r["setup"]["status"], "established");
+        assert_eq!(r["verdict"], "satisfied");
+        assert_eq!(r["open_work"]["status"], "none");
+        assert_eq!(r["trace"]["retries"], json!([]));
+        let facts = &a["facts"];
+        if name == HIDDEN {
+            let transient = &facts["epochs"][0];
+            assert_eq!(transient["ready"]["when"], 168);
+            assert_eq!(transient["preemption"]["when"], 168);
+            assert_eq!(transient["blocking"], json!(null));
+            assert_eq!(transient["beats"].as_array().unwrap().len(), 2);
+            assert_eq!(r["acquisition"]["candidates"][0]["continuous"], false);
+            assert_eq!(r["acquisition"]["winner"]["when"], 179);
+            assert_eq!(r["acquisition"]["ballot"], json!([6, 0]));
+            assert_eq!(r["knowledge"]["conclusion"], "not_requested");
+            let delivered = facts["packets"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|p| p["send"] == transient["beats"][0][1])
+                .unwrap();
+            assert_eq!(delivered["delivered"]["when"], 169);
+            continue;
+        }
+        let slot = if name == ORPHAN { 0 } else { 3 };
+        let count = if name == "P.queue" { 4 } else { 1 };
+        let items = r["knowledge"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), count);
+        assert_eq!(r["setup"]["old_work"]["chosen_by_t0"], true);
+        assert_eq!(r["acquisition"]["winner"]["when"], 62);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["slot"], slot + i);
+            let origin = &facts["clients"][slot + i];
+            assert_eq!(item["origin"], *origin);
+            let p = &item["attempts"][0];
+            assert_eq!(p["adopted_from"].is_object(), i == 0);
+            for (j, at) in [64, 65].into_iter().enumerate() {
+                let k = &item["targets"][j]["commit"];
+                assert_eq!(k["at"]["when"], at);
+                assert_eq!(k["origin"], *origin);
+                assert_eq!(k["at"]["node"], j + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn opening_and_early_knowledge_are_not_a_sealed_claim() {
+    let t = capture(ORPHAN);
+    for end in [
+        t.projection.interval.unwrap(),
+        t.rows.partition_point(|r| r.when <= 66),
+        t.rows.len() - 1,
+    ] {
+        let prefix = Tape::read(&tape::encode(&t.rows[..end])).unwrap();
+        let r = progress::examine(&prefix).unwrap();
+        assert_eq!(r["verdict"], "not_established");
+        assert_eq!(r["acquisition"]["conclusion"], "not_established");
+        // Open work is a horizon observation. The final prefix already
+        // seals that observation but still cannot establish the host tail.
+        assert_eq!(
+            r["open_work"]["status"],
+            if end == t.rows.len() - 1 {
+                "none"
+            } else {
+                "not_established"
+            }
+        );
+        assert_eq!(r["premises"]["status"], "not_established");
+    }
+}
+
+#[test]
+fn testimony_owed_even_to_the_dead_is_not_a_host_debt() {
+    let mut t = capture(SPARSE);
+    let r = t
+        .rows
+        .iter()
+        .find(|r| {
+            r.what == "result"
+                && r.why == "send"
+                && r.when == 62
+                && r.fields["to"] == 0
+                && r.fields["message"]["type"] == "heartbeat"
+        })
+        .unwrap();
+    let desire = r.fields["desire_id"].clone();
+    let id = r.fields["message_id"].clone();
+    let mut n = 0;
+    for row in &mut t.rows {
+        if row.fields.get("desire_id") == Some(&desire) || row.fields.get("message_id") == Some(&id)
+        {
+            row.fields.get_mut("message").unwrap()["type"] = json!("announce");
+            n += 1;
+        }
+    }
+    assert_eq!(n, 4); // desire, attempt, result and drop
+    let altered = Tape::read(&tape::encode(&t.rows)).unwrap();
+    let r = progress::examine(&altered).unwrap();
+    assert_eq!(r["premises"]["status"], "established");
+    assert_eq!(r["acquisition"]["conclusion"], "violated");
+    assert!(
+        r["trace"]["fault"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("heartbeat")
+    );
+    assert!(replay::timed(&altered, Mode::Strict, scenarios::timed_factory).is_err());
+}
+
+#[test]
+fn matching_nack_requires_publication_even_before_the_new_wake() {
+    let mut t = capture(HIDDEN);
+    let i = t
+        .rows
+        .iter()
+        .position(|r| {
+            r.what == "desire"
+                && r.why == "schedule"
+                && r.when == 168
+                && r.fields["deadline"] == 177
+        })
+        .unwrap();
+    t.rows[i].fields.insert("deadline".into(), json!(178));
+    let prefix = Tape::read(&tape::encode(&t.rows[..=i])).unwrap();
+    let a = timed_paxos_account::examine(&prefix).unwrap();
+    assert_eq!(a["facts"]["fault"]["line"], i + 1);
+    assert!(
+        a["facts"]["fault"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("177")
+    );
+}
+
+// Names, roles and declaration bytes only. This gate executes no inhabitant.
+#[test]
+fn colocated_declarations_are_disjoint_and_use_three_voters() {
+    let mut names = std::collections::BTreeSet::new();
+    let mut counts = [0; 3];
+    for row in include_str!("../src/paxos_time/first-b.jsonl")
+        .lines()
+        .chain(include_str!("../src/paxos_time/colocated-b.jsonl").lines())
+    {
+        let c = serde_json::from_str::<serde_json::Value>(row).unwrap();
+        let id = c["id"].as_str().unwrap();
+        assert!(names.insert(id.to_string()));
+        let h = scenarios::header(id).unwrap();
+        assert_eq!(h.schema, 3);
+        assert_eq!(
+            json!([h.world.base_latency, h.world.jitter, h.seed]),
+            c["network"]
+        );
+        match c["family"].as_str().unwrap() {
+            "P.cold" => counts[0] += 1,
+            "P.failover" => counts[1] += 1,
+            "P.orphan" => counts[2] += 1,
+            "P.sparse" | "P.hidden-one" => continue,
+            other => panic!("unexpected family {other}"),
+        }
+        assert_eq!(h.nodes.len(), 3);
+        for n in h.nodes {
+            for role in ["acceptors", "proposers", "learners"] {
+                assert_eq!(n.config[role], json!([0, 1, 2]));
+            }
+        }
+    }
+    assert_eq!(counts, [16, 32, 8]);
+    assert_eq!(names.len(), 58);
+}
+
+#[test]
+fn ordinary_colocated_authority_does_not_require_work() {
+    for name in scenarios::names().filter(|n| {
+        ["P.cold.", "P.failover.", "P.orphan."]
+            .iter()
+            .any(|stem| n.starts_with(stem))
+    }) {
+        let t = capture(name);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["verdict"], "satisfied", "{name}");
+        let cold = name.starts_with("P.cold.");
+        let orphan = name.starts_with("P.orphan.");
+        let s = r["case"]["s"].as_u64().unwrap();
+        assert_eq!(r["acquisition"]["by"], if cold { 16 } else { s + 30 });
+        assert_eq!(r["acquisition"]["winner"]["node"], if cold { 0 } else { 1 });
+        assert_eq!(r["trace"]["retries"], json!([]));
+        assert_eq!(r["open_work"]["status"], "none");
+        if cold {
+            let pause = r["case"]["script"]["pause"] == 0;
+            assert_eq!(r["trace"]["first_wake"]["due"], 9);
+            assert_eq!(r["trace"]["first_wake"]["when"], if pause { 10 } else { 9 });
+            assert_eq!(r["premises"]["pause_lines"].is_array(), pause);
+        } else {
+            let contacts = r["setup"]["contacts"].as_array().unwrap();
+            assert_eq!(contacts.len(), 2);
+            for contact in contacts {
+                assert!((s - 7..=s + 3).contains(&contact["when"].as_u64().unwrap()));
+            }
+            assert_eq!(
+                r["setup"]["cuts"].as_array().unwrap().len(),
+                usize::from(orphan)
+            );
+        }
+        if orphan {
+            assert_eq!(r["knowledge"]["conclusion"], "satisfied");
+            assert_eq!(r["knowledge"]["by"], 79);
+            assert_eq!(
+                r["setup"]["old_work"]["support_by_t0"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        } else {
+            assert_eq!(r["knowledge"]["conclusion"], "not_requested");
+            assert_eq!(r["knowledge"]["items"], json!([]));
+            assert!(
+                !t.rows
+                    .iter()
+                    .any(|x| x.what == "external" || x.why == "commit")
+            );
+        }
+    }
+}
+
+#[test]
+fn absent_quorum_and_no_start_arms_have_opposite_causes() {
+    for name in ["P.availability", "P.broken-start"] {
+        let t = capture(name);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["scope"], "supplement");
+        assert_eq!(r["supplement"]["verified"], true);
+        assert_eq!(r["open_work"]["status"], "none");
+        assert_eq!(r["acquisition"]["candidates"], json!([]));
+        assert_eq!(
+            replay::timed(&t, Mode::Strict, scenarios::timed_factory)
+                .unwrap()
+                .uncertified_answers,
+            0
+        );
+        if name == "P.availability" {
+            assert_eq!(r["premises"]["failures"][0]["kind"], "no_majority");
+            assert_eq!(r["acquisition"]["conclusion"], "no_conclusion");
+            assert_eq!(r["trace"]["reservations"].as_array().unwrap().len(), 1);
+            assert!(r["trace"]["fault"].is_null());
+        } else {
+            assert_eq!(r["premises"]["status"], "established");
+            assert_eq!(r["premises"]["wakes"], 0);
+            assert_eq!(r["trace"]["empty_answers"].as_array().unwrap().len(), 3);
+            assert_eq!(r["trace"]["publications"], json!([]));
+            assert!(
+                r["trace"]["fault"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Schedule")
+            );
+            assert_eq!(r["acquisition"]["conclusion"], "violated");
+            assert_eq!(r["acquisition"]["by"], 16);
+        }
+        let p = Tape::read(&tape::encode(&t.rows[..t.rows.len() - 1])).unwrap();
+        assert_eq!(
+            progress::examine(&p).unwrap()["supplement"]["verified"],
+            false
+        );
+    }
+}
+
+#[test]
+fn exchanging_healthy_and_broken_headers_cannot_supply_a_missing_witness() {
+    let healthy = capture("P.cold.0000");
+    let broken = capture("P.broken-start");
+    for (source, target) in [(&healthy, &broken), (&broken, &healthy)] {
+        let mut rows = source.rows.clone();
+        rows[0] = target.rows[0].clone();
+        let i = source.projection.interval.unwrap() - 1;
+        rows[i].fields = target.rows[target.projection.interval.unwrap() - 1]
+            .fields
+            .clone();
+        let swapped = Tape::read(&tape::encode(&rows)).unwrap();
+        let r = progress::examine(&swapped).unwrap();
+        assert_eq!(r["premises"]["status"], "established");
+        if r["scope"] == "matrix" {
+            assert_eq!(r["acquisition"]["conclusion"], "violated");
+            assert_eq!(r["verdict"], "outcome_miss");
+        } else {
+            assert_eq!(r["supplement"]["verified"], false);
+            assert_eq!(r["verdict"], "supplement_miss");
+        }
+        assert!(replay::timed(&swapped, Mode::Strict, scenarios::timed_factory).is_err());
+    }
+}
+
+#[test]
+fn split_declarations_are_disjoint_and_bind_learner_roles() {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut counts = [0; 3];
+    for row in include_str!("../src/paxos_time/split-b.jsonl").lines() {
+        let cell: serde_json::Value = serde_json::from_str(row).unwrap();
+        let name = cell["id"].as_str().unwrap();
+        assert!(ids.insert(name.to_string()));
+        let h = scenarios::header(name).unwrap();
+        assert_eq!(h.nodes.len(), 6);
+        let learners = match cell["family"].as_str().unwrap() {
+            "P.hidden-two" => {
+                counts[1] += 1;
+                json!([0, 1])
+            }
+            "P.dead-campaigner" => {
+                counts[0] += 1;
+                json!([0, 1, 2])
+            }
+            "P.nack-first" => {
+                counts[2] += 1;
+                json!([0, 1, 2])
+            }
+            other => panic!("unexpected split case {other}"),
+        };
+        assert_eq!(
+            json!([h.world.base_latency, h.world.jitter, h.seed]),
+            cell["network"]
+        );
+        for node in h.nodes {
+            assert_eq!(node.config["proposers"], json!([0, 1, 2]));
+            assert_eq!(node.config["acceptors"], json!([3, 4, 5]));
+            assert_eq!(node.config["learners"], learners);
+        }
+    }
+    assert_eq!(counts, [24, 1, 1]);
+    assert_eq!(ids.len(), 26);
+}
+#[test]
+fn dead_campaigner_offsets_are_from_the_cited_cut_never_the_winner() {
+    for name in scenarios::names().filter(|n| n.starts_with("P.dead-campaigner.")) {
+        let t = capture(name);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["verdict"], "satisfied", "{name}");
+        let anchor = &r["anchor"];
+        let c = anchor["when"].as_u64().unwrap();
+        assert!((53..=63).contains(&c));
+        let cut = &r["setup"]["cuts"][0];
+        let count = r["case"]["script"]["cut"].as_u64().unwrap() as usize;
+        assert_eq!(cut["crash"], anchor["line"]);
+        assert_eq!(cut["results"].as_array().unwrap().len(), count);
+        assert_eq!(cut["abandoned"], 7 - count);
+        assert_eq!(r["setup"]["campaign"]["first_wake"], cut["dispatch"]);
+        assert_eq!(r["interval"]["drain_by"], c + 3);
+        assert_eq!(r["interval"]["outcomes_through"], c + 131);
+        assert_eq!(r["interval"]["host_through"], c + 134);
+        assert_eq!(r["acquisition"]["by"], c + 41);
+        assert_eq!(r["acquisition"]["ballot"], json!([1, 2]));
+        assert_eq!(r["trace"]["hidden"], 0);
+        let tail = t.rows.partition_point(|x| x.when <= c + 131);
+        let p = Tape::read(&tape::encode(&t.rows[..tail])).unwrap();
+        assert_eq!(progress::examine(&p).unwrap()["verdict"], "not_established");
+    }
+}
+#[test]
+fn the_nack_dispatch_not_the_announcement_spends_grace() {
+    let t = capture("P.nack-first.0000");
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["verdict"], "satisfied");
+    let order = &r["trace"]["arrival_order"];
+    assert_eq!(order["checked"], true);
+    assert_eq!(order["high_prepare"]["when"], 21);
+    assert_eq!(order["low_prepare"]["when"], 21);
+    assert_eq!(order["nack"]["when"], 22);
+    assert_eq!(order["announcement"]["when"], 23);
+    let arms = order["grace_results"].as_array().unwrap();
+    assert_eq!(arms.len(), 1);
+    let arm = &t.rows[arms[0].as_u64().unwrap() as usize - 1];
+    assert_eq!(arm.fields["parent_input_id"], order["nack"]["input"]);
+    assert_eq!(arm.fields["deadline"], 42);
+    assert_eq!(r["acquisition"]["by"], 27);
+}

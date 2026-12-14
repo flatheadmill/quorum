@@ -1,0 +1,426 @@
+//! Judge discrimination, not additional protocol histories. Start from the
+//! ledger of an actual capture. Vary one item of *public evidence* at the
+//! judge boundary, leaving everything else (even continuous service) intact.
+//! These counterfactuals deliberately bypass the account's answer checks.
+use super::*;
+use crate::{Incarnation, paxos_time::wire::Message, scenarios, tape};
+use std::io;
+
+struct Sample {
+    rows: Vec<tape::Event>,
+    marker: usize,
+    opening: Projection,
+    cell: &'static Cell,
+    case: Case,
+}
+impl Sample {
+    fn capture(name: &str) -> Self {
+        let cell = cases::cell(name).unwrap();
+        let sim = scenarios::capture(name, Box::new(io::sink())).unwrap();
+        let marker = sim.check_projection().unwrap().interval.unwrap();
+        let rows = sim.rows().to_vec();
+        let opening = Projection::from_rows(&rows[..marker - 1]).unwrap();
+        let mut case = contract(cell);
+        if cell.dead() {
+            split::anchor(&mut case, &rows[..marker - 1])
+                .unwrap()
+                .unwrap();
+        }
+        Self {
+            rows,
+            marker,
+            opening,
+            cell,
+            case,
+        }
+    }
+    fn window(&self) -> Window<'_> {
+        Window {
+            case: &self.case,
+            rows: &self.rows,
+            marker: self.marker,
+            opening: self.opening.clone(),
+            complete: true,
+            next_advance: None,
+        }
+    }
+    fn evidence(&self) -> Facts {
+        let f = account::read(self.window().outcome(), &self.cell.config());
+        assert_eq!(f.fault, None);
+        f
+    }
+    fn setup(&self, f: &Facts) -> Value {
+        setup::inspect(&self.window(), self.cell, f)
+    }
+    fn earns(&self, f: &Facts) -> bool {
+        authority(&self.window(), self.cell, f).1.is_some()
+    }
+    fn trace(&self, f: &Facts) -> Value {
+        trace(&self.window(), self.cell, f, f.epochs.last())
+    }
+}
+const SPARSE: &str = "P.sparse.0000";
+const HIDDEN: &str = "P.hidden-one.0000";
+
+#[test]
+fn each_loss_independently_revokes_an_otherwise_continuous_epoch() {
+    let s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    assert!(s.earns(&f));
+    let at = f.knowledge[0].at;
+    f.epochs[1].preemption = Some(at);
+    assert!(!s.earns(&f));
+    f.epochs[1].preemption = None;
+    f.epochs[1].blocking = Some(f.proposals.last().unwrap().supports[..2].to_vec());
+    assert!(!s.earns(&f));
+    f.epochs[1].blocking = None;
+    f.epochs[1].death = Some(at.line);
+    assert!(!s.earns(&f));
+}
+
+#[test]
+fn the_first_interior_and_last_send_each_matter_even_to_the_dead() {
+    let s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    let beats = f.epochs[1].beats.clone();
+    // Only change testimony addressed to excluded proposer 0. Missing
+    // first send, internal gap 8, and end gap 6 respectively.
+    for t in [62, 66, 170] {
+        f.epochs[1].beats = beats.clone();
+        f.epochs[1]
+            .beats
+            .retain(|(peer, at)| peer.0 != 0 || at.when != t);
+        assert!(!s.earns(&f), "removing heartbeat at {t}");
+    }
+    f.epochs[1].beats = beats;
+    f.epochs[1].beats[2].1.when += 1;
+    assert!(s.earns(&f)); // gap 5 allowed
+}
+
+#[test]
+fn earned_epoch_requires_fresh_life_reservation_time_and_checked_prefix() {
+    let mut s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    let (a, _) = authority(&s.window(), s.cell, &f);
+    assert_eq!(a["candidates"].as_array().unwrap().len(), 1);
+    let saved = f.epochs[1].reservation;
+    f.epochs[1].reservation.line = s.marker as u64 - 1;
+    assert!(!s.earns(&f));
+    f.epochs[1].reservation = saved;
+    f.fault = Some(json!({"line":saved.line,"reason":"unchecked answer"}));
+    assert!(!s.earns(&f));
+    f.fault = None;
+    s.opening.clocks.get_mut(&NodeId(1)).unwrap().incarnation = Incarnation(1);
+    assert!(!s.earns(&f));
+    s.opening.clocks.get_mut(&NodeId(1)).unwrap().incarnation = Incarnation(0);
+    s.case.acquire_by = 61;
+    assert!(!s.earns(&f));
+    assert_eq!(s.trace(&f)["status"], "missed");
+}
+
+#[test]
+fn equal_json_does_not_justify_a_different_origin_slot_life_or_time() {
+    let s = Sample::capture(cases::QUEUE);
+    let judge = |f: &Facts| work(&s.window(), s.cell, f);
+    let mut f = s.evidence();
+    let old = f.knowledge[0].origin.client;
+    let other = f.knowledge[1].origin.client;
+    assert_ne!(old, other);
+    assert_eq!(f.knowledge[0].origin.value, f.knowledge[1].origin.value);
+    f.knowledge[0].origin.client = other;
+    assert_eq!(judge(&f).1["status"], "pending");
+    f.knowledge[0].origin.client = old;
+    f.knowledge[0].slot = Slot(4);
+    assert_eq!(judge(&f).1["status"], "pending");
+    f.knowledge[0].slot = Slot(3);
+    let original = f.knowledge[0].at;
+    f.knowledge[0].at.life = Incarnation(1);
+    assert_eq!(judge(&f).1["status"], "pending");
+    f.knowledge[0].at = original;
+    f.knowledge[0].at.line = s.marker as u64 - 1;
+    assert_eq!(judge(&f).1["status"], "pending");
+    f.knowledge[0].at = original;
+    f.knowledge[0].at.when = 81;
+    let (k, open) = judge(&f);
+    assert_eq!(k["observation"], "missed");
+    assert_eq!(open["status"], "none"); // late but no longer open
+}
+
+#[test]
+fn inheritance_needs_pre_marker_admission_adoption_and_resolution() {
+    let s = Sample::capture(SPARSE);
+    let pending = |f: &Facts| work(&s.window(), s.cell, f).1["status"] == "pending";
+    let mut f = s.evidence();
+    let p = f.proposals.last_mut().unwrap();
+    let committed = p.learned.take();
+    assert!(pending(&f));
+    f.proposals.last_mut().unwrap().learned = committed;
+    let prior = f.proposals.last_mut().unwrap().adopted_from.take();
+    assert!(pending(&f));
+    f.proposals.last_mut().unwrap().adopted_from = prior;
+    assert!(!pending(&f));
+    // Move all references together, so no equality check detects the move.
+    f.clients[3].client.line = s.marker as u64 + 1;
+    for p in f.proposals.iter_mut().filter(|p| p.slot == Slot(3)) {
+        p.origin = f.clients[3].clone();
+    }
+    for k in &mut f.knowledge {
+        k.origin = f.clients[3].clone();
+    }
+    assert!(pending(&f));
+}
+
+#[test]
+fn trace_distinguishes_named_owner_charged_launch_retry_and_empty_gaps() {
+    let h = Sample::capture(HIDDEN);
+    let mut f = h.evidence();
+    assert_eq!(h.trace(&f)["status"], "met");
+    let lost = f.preemptions[0];
+    let p = f
+        .packets
+        .values_mut()
+        .find(|p| p.delivered == Some(lost))
+        .unwrap();
+    p.backing = None;
+    assert_eq!(h.trace(&f)["status"], "missed");
+    let s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    let wrong = trace(&s.window(), s.cell, &f, f.epochs.first());
+    assert_eq!(wrong["status"], "missed");
+    f.reservations.push(*f.reservations.last().unwrap());
+    assert_eq!(s.trace(&f)["status"], "missed");
+    f.reservations.pop();
+    f.retries.push(f.epochs[1].ready);
+    assert_eq!(s.trace(&f)["status"], "missed");
+    f.retries.clear();
+    f.proposals[0].supports.push(f.promises[0].1);
+    assert_eq!(s.trace(&f)["status"], "missed");
+}
+
+#[test]
+fn transfer_requires_actual_survivor_support_no_early_learning_and_drops() {
+    let s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    let proof = f.proposals[3].supports.pop().unwrap();
+    let report = s.setup(&f);
+    assert_eq!(report["old_work"]["chosen_by_t0"], true); // two still certify
+    assert_eq!(report["status"], "setup_not_reached"); // but one named support missing
+    f.proposals[3].supports.push(proof);
+    let when = f.knowledge[0].at.when;
+    f.knowledge[0].at.when = s.cell.t0;
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    f.knowledge[0].at.when = when;
+    f.packets
+        .values_mut()
+        .find(|p| matches!(p.message, Message::Accept { slot: Slot(0), .. }))
+        .unwrap()
+        .dropped = None;
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}
+
+#[test]
+fn contact_old_service_and_script_are_separate_setup_checks() {
+    let mut s = Sample::capture(SPARSE);
+    let mut f = s.evidence();
+    f.epochs[0].beats.clear();
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    let mut f = s.evidence();
+    f.packets.retain(|_, p| {
+        !(p.to == NodeId(2)
+            && matches!(
+                p.message,
+                Message::Heartbeat {
+                    ballot: Ballot(_, NodeId(0))
+                }
+            ))
+    });
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    let f = s.evidence();
+    let r = s.rows.iter_mut().find(|r| r.what == "external").unwrap();
+    r.fields.get_mut("message").unwrap()["value"] = json!("wrong");
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}
+
+#[test]
+fn a_fulfilled_send_is_not_a_reservation_at_the_hidden_cut() {
+    let mut s = Sample::capture(HIDDEN);
+    let mut f = s.evidence();
+    let old = f.promises.remove(0);
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    f.promises.insert(0, old);
+    // Isolate the cut-shape reader. In particular, Send has no record key.
+    let send = s
+        .rows
+        .iter()
+        .find(|r| r.what == "result" && r.why == "send")
+        .unwrap()
+        .clone();
+    let r = s
+        .rows
+        .iter_mut()
+        .find(|r| r.what == "result" && r.why == "save")
+        .unwrap();
+    let at = line(r);
+    let parent = r.fields["parent_input_id"].clone();
+    r.why = send.why;
+    r.fields = send.fields;
+    r.fields.insert("parent_input_id".into(), parent);
+    let report = s.setup(&f);
+    assert_eq!(report["status"], "setup_not_reached");
+    assert_eq!(report["faults"][0]["cut"]["results"], json!([at]));
+}
+
+#[test]
+fn a_split_quorum_is_not_a_majority_of_all_configured_processes() {
+    let mut s = Sample::capture(SPARSE);
+    // 2 of 3 voters, 3 of 6 processes. Other host debts are orthogonal.
+    s.case.live = vec![NodeId(1), NodeId(3), NodeId(4)];
+    let failures = |x: &Sample| {
+        assess(x.window(), x.cell, json!({})).unwrap()["premises"]["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "no_majority")
+    };
+    assert!(!failures(&s));
+    s.case.live.pop();
+    assert!(failures(&s));
+}
+
+#[test]
+fn observed_outcomes_cannot_substitute_for_clear_work_or_a_clean_trace() {
+    let met = json!({"conclusion":"satisfied"});
+    let none = json!({"status":"none"});
+    let clean = json!({"status":"met"});
+    assert!(obligations_met(&met, &met, &none, &clean));
+    assert!(!obligations_met(
+        &met,
+        &met,
+        &json!({"status":"pending"}),
+        &clean
+    ));
+    assert!(!obligations_met(
+        &met,
+        &met,
+        &none,
+        &json!({"status":"missed"})
+    ));
+}
+
+#[test]
+fn campaign_cut_anchor_excludes_the_next_epoch_and_demands_both_contacts() {
+    let s = Sample::capture("P.dead-campaigner.0002");
+    let f = s.evidence();
+    let mut declared = contract(s.cell);
+    let prefix = &s.rows[..s.marker - 1];
+    let cut = split::anchor(&mut declared, prefix).unwrap().unwrap();
+    let t = cut["when"].as_u64().unwrap();
+    assert_eq!(
+        (declared.s, declared.acquire_by, declared.horizon),
+        (t, t + 41, t + 131)
+    );
+    assert!(
+        split::anchor(
+            &mut contract(s.cell),
+            &prefix[..cut["line"].as_u64().unwrap() as usize - 1]
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(s.setup(&f)["status"], "established");
+    let mut f = f;
+    // Remove only the original owner's contact to the campaigner. It is
+    // not live after the cut but it was owed this earlier contact.
+    f.packets.retain(|_, p| {
+        !(p.to == NodeId(1)
+            && matches!(
+                p.message,
+                Message::Heartbeat {
+                    ballot: Ballot(_, NodeId(0))
+                }
+            ))
+    });
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}
+#[test]
+fn visible_debt_requires_the_announcement_and_the_exact_exposed_voters() {
+    for (n, count) in [(0, 0), (1, 1), (2, 3)] {
+        let name = format!("P.dead-campaigner.{n:04}");
+        let s = Sample::capture(&name);
+        let mut f = s.evidence();
+        let report = s.setup(&f);
+        assert_eq!(
+            report["campaign"]["promises_by_drain"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count
+        );
+        let p = f
+            .packets
+            .values_mut()
+            .find(|p| {
+                p.to == NodeId(2)
+                    && p.message
+                        == Message::Announce {
+                            ballot: Ballot(1, NodeId(1)),
+                        }
+            })
+            .unwrap();
+        p.delivered.as_mut().unwrap().when = s.case.s + 4;
+        assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+        if count > 0 {
+            let mut f = s.evidence();
+            let i = f
+                .promises
+                .iter()
+                .position(|(b, _)| *b == Ballot(1, NodeId(1)))
+                .unwrap();
+            f.promises.remove(i);
+            assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+        }
+    }
+}
+#[test]
+fn two_hidden_promises_cannot_be_pooled_at_one_voter_or_spent_twice() {
+    let s = Sample::capture("P.hidden-two.0000");
+    let mut f = s.evidence();
+    let preempt = &f.preemptions[0];
+    assert!(split::charged(&s.window(), s.cell, &f, &[preempt]));
+    assert!(!split::charged(
+        &s.window(),
+        s.cell,
+        &f,
+        &[preempt, preempt]
+    ));
+    f.promises[0].1.node = NodeId(5);
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    assert_eq!(s.trace(&f)["status"], "missed");
+}
+#[test]
+fn arrival_order_needs_same_acceptor_ancestry_and_no_second_anchor() {
+    let mut s = Sample::capture("P.nack-first.0000");
+    let mut f = s.evidence();
+    assert_eq!(s.trace(&f)["status"], "met");
+    let n = f.preemptions[0];
+    let nack = f
+        .packets
+        .values_mut()
+        .find(|p| p.delivered == Some(n))
+        .unwrap();
+    nack.responding_to = None;
+    assert_eq!(s.trace(&f)["status"], "missed");
+    let f = s.evidence();
+    let mut extra = s
+        .rows
+        .iter()
+        .find(|r| {
+            r.when == 22 && r.what == "result" && r.why == "schedule" && r.fields["node"] == 1
+        })
+        .unwrap()
+        .clone();
+    extra.when = 23;
+    let i = s.rows.partition_point(|r| r.when <= 23);
+    s.rows.insert(i, extra);
+    assert_eq!(s.trace(&f)["status"], "missed");
+}

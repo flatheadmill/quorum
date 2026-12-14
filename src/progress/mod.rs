@@ -5,6 +5,7 @@ mod fixtures;
 mod history;
 mod host;
 mod native;
+mod paxos;
 mod work;
 
 use crate::projection::{Projection, Tape};
@@ -163,6 +164,13 @@ pub fn examine(tape: &Tape) -> Result<Value> {
         .ok_or("progress requires a header")?;
     if h.schema != crate::time::SCHEMA {
         return Err("progress requires schema 3".into());
+    }
+    if h.scenario.starts_with("P.")
+        || h.nodes
+            .iter()
+            .any(|s| s.algorithm == crate::paxos_time::cases::ALGORITHM)
+    {
+        return paxos::examine(tape, h);
     }
     if h.scenario.starts_with("R.")
         || h.nodes

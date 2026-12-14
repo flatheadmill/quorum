@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn measure(w: &Window) -> Result<Value> {
+    measure_for(w, &w.case.members)
+}
+
+// Proposer and learner lives still owe delivery and Wake service. Only
+// acceptors count toward the quorum availability premise.
+pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
     let c = w.case;
     let mut failed = Vec::new();
     let mut witnesses = Vec::new();
@@ -22,9 +28,8 @@ pub(super) fn measure(w: &Window) -> Result<Value> {
     let mut pause = None;
     let mut starts = 0;
     let mut wakes = 0;
-    if c.live.len() * 2 <= c.members.len() {
-        failed
-            .push(json!({"kind":"no_majority","line":w.marker,"members":c.members,"live":c.live}));
+    if voters.iter().filter(|n| c.live.contains(n)).count() * 2 <= voters.len() {
+        failed.push(json!({"kind":"no_majority","line":w.marker,"members":voters,"live":c.live}));
     }
     for node in &c.live {
         match w.opening.clocks.get(node) {

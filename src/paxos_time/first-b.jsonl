@@ -1,0 +1,3 @@
+{"D":3,"expect":{"acquisition":70,"knowledge":79,"open_work":"none","premise":"established"},"family":"P.orphan","horizon":171,"id":"P.orphan.0000","network":[1,0,7],"s":40,"script":{"crash":40,"cut":3,"owner":1},"t0":43,"tail":3}
+{"D":0,"expect":{"acquisition":189,"knowledge":null,"open_work":"none","premise":"established"},"family":"P.hidden-one","horizon":285,"id":"P.hidden-one.0000","network":[1,0,7],"s":157,"script":{"owner":0},"t0":157,"tail":3}
+{"D":3,"expect":{"acquisition":71,"knowledge":80,"open_work":"none","premise":"established"},"family":"P.sparse","horizon":172,"id":"P.sparse.0000","network":[1,0,7],"s":41,"script":{"owner":1},"t0":44,"tail":3}
