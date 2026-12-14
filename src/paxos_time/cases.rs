@@ -1,5 +1,5 @@
 //! The revision B rows are literal, including the marker hash domain.
-//! The queue discriminator and controls are separate, never matrix credit.
+//! Supplements and the queue discriminator are separate, never matrix credit.
 use super::{policy::Paxos, wire::Config};
 use crate::{
     NodeId, Result, Simulator, Slot, scenarios,
@@ -34,6 +34,12 @@ pub(crate) struct Cell {
     pub digest: String,
 }
 impl Cell {
+    pub fn returning(&self) -> bool {
+        self.family == "P.return"
+    }
+    pub fn high_return(&self) -> bool {
+        self.returning() && self.script["cuts"] == json!([9, 18])
+    }
     pub fn orphan(&self) -> bool {
         self.family == "P.orphan"
     }
@@ -68,7 +74,7 @@ impl Cell {
         self.family == "P.churn" || self.immediate()
     }
     fn colocated(&self) -> bool {
-        self.cold() || self.failover() || self.orphan() || self.race()
+        self.cold() || self.failover() || self.orphan() || self.race() || self.returning()
     }
     pub fn config(&self) -> Config {
         Config {
@@ -100,6 +106,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .chain(include_str!("immediate-b.jsonl").lines())
         .chain(include_str!("controls.jsonl").lines())
         .chain([EXTRA])
+        .chain(include_str!("return.jsonl").lines())
         .map(|row| {
             let mut c: Cell = serde_json::from_str(row).expect("frozen cell");
             c.digest = tape::hash(row.as_bytes());
@@ -239,7 +246,26 @@ fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
         return Ok(0);
     }
     w.spawn_all()?;
-    if c.dead() {
+    if c.returning() {
+        // Each lost life finishes just the Save. Leave the next input
+        // (including a same-tick Start) to the normal world ordering.
+        for (i, cut) in c.script["cuts"]
+            .as_array()
+            .ok_or("missing cuts")?
+            .iter()
+            .enumerate()
+        {
+            if i != 0 {
+                w.recover(old)?;
+            }
+            let due = cut.as_u64().ok_or("invalid cut tick")?;
+            w.run(due - 1)?;
+            w.arm_crash(old, w.next_input_id(), 1)?;
+            w.step()?;
+        }
+        w.run(c.s)?;
+        w.recover(old)?;
+    } else if c.dead() {
         return dead_campaigner(w, c);
     } else if c.nack_first() {
         w.crash(NodeId(2))?;

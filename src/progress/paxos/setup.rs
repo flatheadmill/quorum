@@ -27,6 +27,16 @@ fn controls(c: &Cell, s: u64) -> Vec<Value> {
         if c.id == cases::AVAILABILITY {
             a.extend([json!([0, "crash", 1, null]), json!([0, "crash", 2, null])]);
         }
+    } else if c.returning() {
+        a.extend([json!([8, "arm_crash", 0, 1]), json!([9, "crash", 0, 1])]);
+        if c.high_return() {
+            a.extend([
+                json!([9, "recover", 0]),
+                json!([17, "arm_crash", 0, 1]),
+                json!([18, "crash", 0, 1]),
+            ]);
+        }
+        a.push(json!([40, "recover", 0]));
     } else if c.dead() {
         a.extend([
             json!([40, "crash", 0, null]),
@@ -165,7 +175,7 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
             let suffix = r.fields["abandoned_desires"].as_array().map(Vec::len);
             let valid = if c.dead() {
                 split::cut(c, dispatch, &results, suffix)
-            } else if c.hidden() || c.nack_first() {
+            } else if c.hidden() || c.nack_first() || c.returning() {
                 dispatch.is_some_and(|x| x.why == "wake")
                     && matches!(results.as_slice(), [x] if x.why == "save"
                         && x.fields["record"]["record"] == "campaign_reserved")
@@ -219,6 +229,8 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
             faults.push(json!({"kind":kind,"line":marker}));
         }
         report["starts"] = json!(starts);
+    } else if c.returning() {
+        returning::opening(w, c, f, &mut report, &mut faults);
     } else if c.hidden() || c.nack_first() {
         split::prefix(w, c, f, &mut report, &mut faults);
     } else {

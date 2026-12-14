@@ -658,3 +658,228 @@ fn missing_end_coverage_is_an_acquisition_miss_without_a_second_launch() {
     );
     assert!(r["acquisition"]["sustained"].is_null());
 }
+
+const LOW: &str = "P.return.0000";
+const HIGH: &str = "P.return.0001";
+
+#[test]
+fn a_continuing_epoch_needs_the_actual_earlier_launch_and_both_durable_votes() {
+    let s = Sample::capture(LOW);
+    let w = s.window();
+    let mut f = s.evidence();
+    let (new, winner) = authority(&w, s.cell, &f);
+    assert!(winner.is_none());
+    assert_eq!(new["candidates"], json!([]));
+    assert_eq!(returning::continuity(&w, s.cell, &f)["observation"], "met");
+    for i in 0..2 {
+        let mut changed = s.evidence();
+        let missing = changed.epochs[0].quorum[i].backing;
+        changed.promises.retain(|&(_, at)| at != missing);
+        assert_eq!(s.setup(&changed)["status"], "setup_not_reached");
+        assert_eq!(
+            returning::continuity(&w, s.cell, &changed)["observation"],
+            "missed"
+        );
+    }
+    let first = f.epochs[0].quorum[0].clone();
+    f.epochs[0].quorum[1] = first;
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+    let mut f = s.evidence();
+    let r = f.epochs[0].reservation;
+    f.reservations.retain(|&(_, at)| at != r);
+    assert_eq!(
+        returning::continuity(&w, s.cell, &f)["observation"],
+        "missed"
+    );
+}
+
+#[test]
+fn a_checked_return_contact_cannot_replace_continued_service_or_vice_versa() {
+    let s = Sample::capture(LOW);
+    let w = s.window();
+    let mut f = s.evidence();
+    for p in f.packets.values_mut() {
+        if p.to == NodeId(0) && p.delivered.is_some_and(|d| d.when <= 47) {
+            p.backing = None;
+        }
+    }
+    let x = returning::continuity(&w, s.cell, &f);
+    assert_eq!(x["sustained"], true);
+    assert_eq!(x["timely"], false);
+    assert_eq!(x["observation"], "missed");
+    for node in [NodeId(0), NodeId(2)] {
+        let mut f = s.evidence();
+        f.epochs[0]
+            .beats
+            .retain(|&(n, b)| n != node || b.when <= 152);
+        let x = returning::continuity(&w, s.cell, &f);
+        assert_eq!(x["timely"], true);
+        assert_eq!(x["observation"], "missed");
+        assert_eq!(s.setup(&f)["status"], "established");
+    }
+}
+
+#[test]
+fn an_extra_launch_or_retry_is_not_clean_continuity() {
+    let s = Sample::capture(LOW);
+    let mut f = s.evidence();
+    assert_eq!(s.trace(&f)["status"], "met");
+    let dispatch = f.epochs[0].beats.last().unwrap().1;
+    f.retries.push(dispatch);
+    assert_eq!(s.trace(&f)["status"], "missed");
+    f.retries.clear();
+    f.reservations.push((Ballot(2, NodeId(1)), dispatch));
+    assert_eq!(s.trace(&f)["launch_budget"], false);
+}
+
+#[test]
+fn a_takeover_needs_a_new_quorum_and_the_old_owners_local_retirement() {
+    let s = Sample::capture(HIGH);
+    let mut f = s.evidence();
+    assert!(s.earns(&f));
+    assert_eq!(s.trace(&f)["status"], "met");
+    f.epochs[0].preemption = None;
+    assert_eq!(s.trace(&f)["status"], "missed");
+    assert_eq!(s.setup(&f)["status"], "established");
+    let mut f = s.evidence();
+    let old = f.epochs[0].quorum[0].clone();
+    f.epochs[1].quorum[0] = old;
+    assert!(!s.earns(&f));
+    let mut f = s.evidence();
+    f.epochs[1].reservation = f.reservations[1].1;
+    assert!(!s.earns(&f));
+    let mut f = s.evidence();
+    f.epochs[1].quorum.pop();
+    assert!(!s.earns(&f));
+}
+
+#[test]
+fn the_renewed_arm_is_the_frozen_patience_not_merely_some_arm() {
+    // The contact is real and timely. Only the deadline it produced differs.
+    let mut s = Sample::capture(LOW);
+    let f = s.evidence();
+    let before = returning::continuity(&s.window(), s.cell, &f);
+    assert_eq!(before["observation"], "met");
+    let i = before["contact"]["registration"].as_u64().unwrap() as usize - 1;
+    let due = s.rows[i].fields["deadline"].as_u64().unwrap();
+    s.rows[i].fields["deadline"] = json!(due - 4);
+    let after = returning::continuity(&s.window(), s.cell, &f);
+    assert_eq!(after["sustained"], true);
+    assert!(after["contact"].is_null());
+    assert_eq!(after["observation"], "missed");
+}
+
+#[test]
+fn an_owner_that_went_quiet_before_the_marker_is_not_an_incumbent() {
+    // The takeover history has no continuity check to fall back on.
+    let s = Sample::capture(HIGH);
+    let mut f = s.evidence();
+    assert_eq!(s.setup(&f)["status"], "established");
+    f.epochs[0].beats.retain(|(_, at)| at.when <= 30);
+    assert_eq!(s.setup(&f)["incumbent"]["checked"], false);
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}
+
+#[test]
+fn the_restored_watermark_is_part_of_the_opening() {
+    // Same records on disk, but the returned life started below them.
+    let s = Sample::capture(HIGH);
+    let mut f = s.evidence();
+    let start = f
+        .publications
+        .iter_mut()
+        .find(|p| {
+            p["cause"] == "start" && p["dispatch"]["node"] == 0 && p["dispatch"]["when"] == 40
+        })
+        .unwrap();
+    assert_eq!(start["watermark"], json!(Ballot(2, NodeId(0))));
+    start["watermark"] = json!(Ballot(1, NodeId(0)));
+    assert_eq!(s.setup(&f)["returning"]["checked"], false);
+    assert_eq!(s.setup(&f)["status"], "setup_not_reached");
+}
+
+#[test]
+fn the_new_campaign_is_the_least_ballot_above_the_restored_watermark() {
+    let s = Sample::capture(HIGH);
+    let mut f = s.evidence();
+    assert_eq!(s.trace(&f)["status"], "met");
+    let higher = Ballot(4, NodeId(0));
+    f.reservations.last_mut().unwrap().0 = higher;
+    f.epochs[1].ballot = higher;
+    let t = s.trace(&f);
+    assert_eq!(t["launch_budget"], false);
+    assert_eq!(t["status"], "missed");
+}
+
+#[test]
+fn a_takeover_from_an_owner_that_fell_silent_at_the_marker_is_not_the_cost_of_w() {
+    // Service through 40 is intact, so the opening still holds. From the
+    // marker on the old owner sends nothing. 0 then campaigns because it
+    // heard nobody, which any watermark would do.
+    let s = Sample::capture(HIGH);
+    let mut f = s.evidence();
+    f.epochs[0].beats.retain(|(_, at)| at.when < 40);
+    assert_eq!(s.setup(&f)["status"], "established");
+    assert!(s.earns(&f));
+    assert_eq!(
+        s.trace(&f)["status"],
+        "missed",
+        "no lower heartbeat was refused and the old owner had stopped serving"
+    );
+}
+
+#[test]
+fn a_lower_heartbeat_and_service_to_both_peers_are_independent() {
+    // At delay three, a pre-marker Send still reaches the returned life.
+    let s = Sample::capture("P.return.0003");
+    let mut f = s.evidence();
+    f.epochs[0].beats.retain(|(_, send)| send.when < 40);
+    let trace = s.trace(&f);
+    assert_eq!(s.setup(&f)["status"], "established");
+    assert_eq!(trace["displacement"]["refused"], true);
+    assert_eq!(trace["displacement"]["served"], false);
+    assert_eq!(trace["status"], "missed");
+
+    let mut f = s.evidence();
+    for p in f.packets.values_mut() {
+        if p.to == NodeId(0)
+            && p.send.node == NodeId(1)
+            && matches!(p.message, Message::Heartbeat { .. })
+        {
+            p.delivered = None;
+        }
+    }
+    let trace = s.trace(&f);
+    assert_eq!(trace["displacement"]["served"], true);
+    assert_eq!(trace["displacement"]["refused"], false);
+    assert_eq!(trace["status"], "missed");
+}
+
+#[test]
+fn the_start_registration_is_not_inferred_from_the_winning_time() {
+    for name in [LOW, HIGH] {
+        let mut s = Sample::capture(name);
+        let f = s.evidence();
+        assert_eq!(s.trace(&f)["return_arm"], 49);
+        s.opening.clocks.get_mut(&NodeId(0)).unwrap().registration =
+            Some(crate::time::LocalTime(45));
+        assert_eq!(s.trace(&f)["status"], "missed");
+    }
+}
+
+#[test]
+fn a_bad_opening_or_account_cannot_verify_a_return() {
+    let s = Sample::capture(HIGH);
+    let w = s.window();
+    let mut f = s.evidence();
+    let valid = assess(s.window(), s.cell, json!({})).unwrap();
+    assert_eq!(valid["supplement"]["verified"], true);
+    let mut r = valid.clone();
+    r["setup"]["status"] = json!("setup_not_reached");
+    returning::check(&w, s.cell, &f, &mut r);
+    assert_eq!(r["supplement"]["verified"], false);
+    let mut r = valid;
+    f.fault = Some(json!({"line":w.marker+1}));
+    returning::check(&w, s.cell, &f, &mut r);
+    assert_eq!(r["supplement"]["verified"], false);
+}

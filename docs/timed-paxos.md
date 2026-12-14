@@ -94,6 +94,41 @@ P.nack-first checks the simultaneous launch, the two Prepare dispatches
 at voter 3, the Nack tied to the second request, and a single replacement
 at tick 22. The announcement at 23 cannot purchase another grace period.
 
+**Returning proposer.** The 16 P.return supplements pair each unpaused
+network with two histories of node 0. The even suffix cuts after just
+the reservation at 9. The next suffix adds an immediate recovery and a
+second reservation-only cut at 18. Neither life sends. Both histories
+recover 0 again at 40, then mark the interval **after** Start. Outstanding
+traffic drains by 43; outcomes end at 168, host obligations at 171.
+
+Read `setup.returning` for the records and reconstructed watermark.
+In both histories `setup.incumbent` needs an earlier reservation and two
+distinct durable Promise replies making 1 Ready at (1,1) before 40.
+Service starts on that same input. The return changes the question:
+
+- Low, (1,0): `continuity` follows that very epoch through 168. Check its
+  contact with the new life of 0 by 47, including the renewed registration.
+  The send can precede the marker. No new campaign is allowed.
+  `acquisition` is not requested and the old epoch is not a fresh winner.
+- High, (2,0): the old authority cannot renew 0’s patience. Require one
+  new (3,0) campaign, a new durable quorum, acquisition by 56 and continued
+  service. The previous owner must actually step down. Loss of voting
+  support alone is not a local step-down. Check `trace.displacement`:
+  1 must keep serving both peers until that step-down. A lower heartbeat
+  must reach the returned 0 before its new reservation, with no change
+  to the registration. A takeover after silence could meet the deadline
+  without telling us anything about the saved ballot.
+
+In both cases `trace.return_arm` must be 49. Meeting an upper bound
+does not distinguish a shortened Start timer. The low history alone also
+cannot show that 0 consulted its saved ballot: it would renew on (1,1)
+even if it forgot (1,0). The high history makes the difference visible.
+
+Neither history has a client or allows a retry. `supplement.verified`
+requires the declared opening, host, authority, trace and work checks
+together. These pairs test two specific saved histories, not general
+availability after recovery.
+
 **Separate controls.** P.availability crashes two voters. The evidence must
 show the missing majority and no authority. P.broken-start suppresses all
 three Start publications at the inhabitant boundary, not in the scheduler.

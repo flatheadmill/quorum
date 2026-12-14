@@ -604,3 +604,78 @@ fn a_dialect_mismatch_is_not_a_diagnostic_acquisition_miss() {
         }
     }
 }
+
+#[test]
+fn return_pairs_cover_the_eight_unpaused_networks_outside_the_matrix() {
+    let cold: Vec<_> = include_str!("../src/paxos_time/colocated-b.jsonl")
+        .lines()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap())
+        .filter(|r| r["family"] == "P.cold" && r["script"]["pause"].is_null())
+        .collect();
+    let rows = include_str!("../src/paxos_time/return.jsonl").lines();
+    assert_eq!(cold.len(), 8);
+    assert_eq!(rows.clone().count(), 16);
+    for (i, row) in rows.enumerate() {
+        let c = serde_json::from_str::<serde_json::Value>(row).unwrap();
+        assert_eq!(c["id"], format!("P.return.{i:04}"));
+        let h = scenarios::header(c["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            json!([h.world.base_latency, h.world.jitter, h.seed]),
+            cold[i / 2]["network"]
+        );
+        assert_eq!(
+            c["script"]["cuts"],
+            if i % 2 == 0 {
+                json!([9])
+            } else {
+                json!([9, 18])
+            }
+        );
+        assert_eq!(c["s"], 40);
+        assert_eq!(c["t0"], 43);
+        assert_eq!(c["horizon"], 168);
+    }
+}
+
+#[test]
+fn return_continuity_is_not_fresh_authority_and_needs_the_host_tail() {
+    for (name, high) in [("P.return.0000", false), ("P.return.0001", true)] {
+        let t = capture(name);
+        let r = progress::examine(&t).unwrap();
+        assert_eq!(r["scope"], "supplement");
+        assert_eq!(r["verdict"], "supplement_verified");
+        assert_eq!(r["setup"]["incumbent"]["ballot"], json!([1, 1]));
+        assert_eq!(
+            r["setup"]["incumbent"]["quorum"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(r["setup"]["returning"]["checked"], true);
+        let marker = r["interval"]["marker"].as_u64().unwrap();
+        assert!(r["setup"]["incumbent"]["ready"]["line"].as_u64().unwrap() < marker);
+        assert_eq!(r["interval"]["drain_by"], 43);
+        assert_eq!(r["trace"]["incumbent_retired"], high);
+        assert_eq!(r["knowledge"]["conclusion"], "not_requested");
+        assert_eq!(r["open_work"]["status"], "none");
+        if high {
+            assert_eq!(r["continuity"]["conclusion"], "not_requested");
+            assert_eq!(r["acquisition"]["ballot"], json!([3, 0]));
+            assert_eq!(r["acquisition"]["by"], 56);
+            assert!(r["acquisition"]["winner"]["line"].as_u64().unwrap() > marker);
+        } else {
+            assert_eq!(r["acquisition"]["conclusion"], "not_requested");
+            assert!(r["acquisition"]["winner"].is_null());
+            assert_eq!(
+                r["continuity"]["epoch"]["ready"],
+                r["setup"]["incumbent"]["ready"]
+            );
+            assert_eq!(r["continuity"]["contact_by"], 47);
+            assert_eq!(r["continuity"]["timely"], true);
+        }
+        for n in [marker as usize, t.rows.len() - 1] {
+            let prefix = Tape::read(&tape::encode(&t.rows[..n])).unwrap();
+            let part = progress::examine(&prefix).unwrap();
+            assert_eq!(part["verdict"], "not_established");
+            assert_eq!(part["supplement"]["verified"], false);
+        }
+    }
+}

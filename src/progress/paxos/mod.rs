@@ -3,6 +3,7 @@
 mod churn;
 mod controls;
 mod immediate;
+mod returning;
 mod setup;
 mod split;
 #[cfg(test)]
@@ -25,7 +26,7 @@ fn contract(c: &Cell) -> Case {
     let members = c.members();
     let live = if c.id == cases::AVAILABILITY {
         vec![NodeId(0)]
-    } else if c.cold() {
+    } else if c.cold() || c.returning() {
         members.clone()
     } else if c.dead() {
         (2..=5).map(NodeId).collect()
@@ -118,7 +119,7 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
         let timely = e.ready.when <= w.case.acquire_by;
         let mut continuous = serving && !lost;
         let mut candidate = json!({"epoch":e,"timely":timely,"service":peers});
-        if c.race() {
+        if c.race() || c.returning() {
             let fresh = churn::fresh_quorum(w, f, e);
             let higher = f.reservations.iter().find(|(b, _)| *b > e.ballot);
             eligible &= fresh && !lost && higher.is_none();
@@ -152,6 +153,16 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
     } else {
         "missed"
     };
+    if c.returning() && !c.high_return() {
+        // No new authority is owed. Keep any fresh candidates visible;
+        // the old owner never enters this list.
+        return (
+            json!({"observation":"not_requested","candidates":candidates,
+            "winner":null,"ballot":null,"by":null,"deadline_boundary":null,
+            "horizon_boundary":w.boundary(w.case.horizon)}),
+            None,
+        );
+    }
     let mut report = json!({"observation":observation,"candidates":candidates,"winner":winner.map(|e|e.ready),"ballot":winner.map(|e|e.ballot),
         "by":w.case.acquire_by,"deadline_boundary":w.boundary(w.case.acquire_by),"horizon_boundary":w.boundary(w.case.horizon)});
     if c.race() {
@@ -259,6 +270,9 @@ fn trace(w: &Window, c: &Cell, f: &Facts, winner: Option<&Epoch>) -> Value {
     if c.race() {
         return churn::trace(w, c, f, winner);
     }
+    if c.returning() {
+        return returning::trace(w, c, f, winner);
+    }
     if c.control() {
         return controls::trace(w, c, f);
     }
@@ -329,7 +343,7 @@ pub(super) fn examine(t: &Tape, h: &Header) -> Result<Value> {
     let c = account::declaration(h)?;
     let mut case = contract(c);
     let mut r = json!({"version":"multi-paxos-time-progress/1","case":c,"case_sha256":c.digest,"source_sha256":t.sha256,
-        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control(){"supplement"}else{"matrix"},"verdict":"not_established"});
+        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control() || c.returning() {"supplement"}else{"matrix"},"verdict":"not_established"});
     let Some(marker) = t.projection.interval else {
         for k in ["setup", "premises", "open_work", "trace"] {
             r[k] = json!({"status":"not_established"});
@@ -411,6 +425,8 @@ fn assess(w: Window<'_>, c: &Cell, mut r: Value) -> Result<Value> {
         "not_established"
     } else if setup["status"] != "established" {
         "setup_not_reached"
+    } else if c.returning() {
+        "not_established" // Check the specific obligation below.
     } else if c.immediate() {
         // Only diagnose can count this control. A wrong timer dialect or
         // an unchecked suffix cannot stand in for an acquisition miss.
@@ -428,6 +444,9 @@ fn assess(w: Window<'_>, c: &Cell, mut r: Value) -> Result<Value> {
     r["trace"] = trace;
     if c.control() {
         controls::check(&w, c, &mut r);
+    }
+    if c.returning() {
+        returning::check(&w, c, &f, &mut r);
     }
     if c.immediate() {
         immediate::diagnose(&w, &f, &mut r);

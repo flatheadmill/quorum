@@ -59,7 +59,7 @@ pub(super) fn fresh_quorum(w: &Window, f: &Facts, e: &Epoch) -> bool {
         })
 }
 
-fn schedule<'a>(rows: &'a [Event], input: &Event) -> Option<&'a Event> {
+pub(super) fn schedule<'a>(rows: &'a [Event], input: &Event) -> Option<&'a Event> {
     rows.iter().find(|r| {
         fulfilled(r, "schedule")
             && r.fields["node"] == input.fields["to"]
