@@ -318,6 +318,17 @@ impl Audit<'_> {
             l.p2 = None;
             l.heartbeat = None;
         }
+        // In the diagnostic dialect a witnessed displacement creates a
+        // one-tick obligation. Idle testimony still raises the watermark
+        // above, but only checked contact can replace the acquisition arm.
+        if self.c.immediate {
+            if displaced {
+                l.idle = Some(plus(self.now, 1)?);
+            } else if contact && l.idle.is_some() && l.seen == Some(b) {
+                self.anchor()?;
+            }
+            return Ok(());
+        }
         let first = l.grace.is_none_or(|g| g < b);
         let eligible = l.seen == Some(b) && (displaced || (l.idle.is_some() && (first || contact)));
         if eligible {

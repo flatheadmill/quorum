@@ -7,6 +7,10 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub case: String,
+    // The diagnostic timer dialect is explicit in the header. Leave
+    // every pre-existing configuration byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
     pub proposers: Vec<NodeId>,
     pub acceptors: Vec<NodeId>,
     pub learners: Vec<NodeId>,

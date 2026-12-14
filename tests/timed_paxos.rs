@@ -504,3 +504,103 @@ fn the_same_deadlines_can_produce_two_launches_or_either_owner() {
         assert!(early["acquisition"]["winner"].is_null());
     }
 }
+
+#[test]
+fn immediate_declarations_pair_each_healthy_race_exactly_once() {
+    let healthy = include_str!("../src/paxos_time/churn-b.jsonl").lines();
+    let immediate = include_str!("../src/paxos_time/immediate-b.jsonl").lines();
+    assert_eq!(healthy.clone().count(), 168);
+    assert_eq!(immediate.clone().count(), 168);
+    for (a, b) in healthy.zip(immediate) {
+        let expected = a
+            .replace("P.churn", "P.immediate")
+            .replace("all-serve", "at-least-one-miss");
+        assert_eq!(b, expected);
+        let c = serde_json::from_str::<serde_json::Value>(b).unwrap();
+        let h = scenarios::header(c["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            json!([h.world.base_latency, h.world.jitter, h.seed]),
+            c["network"]
+        );
+        for n in h.nodes {
+            assert_eq!(n.config["immediate"], true);
+            for role in ["proposers", "acceptors", "learners"] {
+                assert_eq!(n.config[role], json!([0, 1, 2]));
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_idle_grace_does_not_suppress_queued_contact_or_force_a_miss() {
+    let t = capture("P.immediate.0008");
+    let r = progress::examine(&t).unwrap();
+    let d = &r["diagnostic"];
+    assert_eq!(d["result"], "hit");
+    assert!(d["first_failed_obligation"].is_null());
+    assert_eq!(r["acquisition"]["winner"]["when"], 33);
+    let first = &r["trace"]["first_timer_change"];
+    assert_eq!(first["dispatch"]["when"], 32);
+    assert_eq!(first["healthy_deadline"], 52);
+    assert!(first["schedule"].is_null());
+    let x = &r["trace"]["contenders"][0];
+    assert_eq!(x["action"], "superseded");
+    let arrivals = &x["deliveries"];
+    assert!(arrivals[1]["schedule"].is_null());
+    assert_eq!(arrivals[2]["deadline"], 55);
+    assert_eq!(r["open_work"]["status"], "none");
+}
+
+#[test]
+fn a_race_can_miss_under_timely_service_without_a_single_retry() {
+    let t = capture("P.immediate.0072");
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["premises"]["status"], "established");
+    assert_eq!(r["trace"]["first_timer_change"]["deadline"], 33);
+    assert_eq!(r["trace"]["retries"], json!([]));
+    assert_eq!(r["diagnostic"]["result"], "miss");
+    assert_eq!(r["acquisition"]["conclusion"], "violated");
+    assert_eq!(
+        r["diagnostic"]["first_failed_obligation"]["kind"],
+        "launch_budget"
+    );
+    assert!(r["diagnostic"]["acquisition_failure_line"].is_number());
+    assert!(
+        !r["diagnostic"]["transient_ready"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r["open_work"]["status"], "none");
+    let end = t.rows.partition_point(|r| r.when <= 150);
+    let early = Tape::read(&tape::encode(&t.rows[..end])).unwrap();
+    assert_eq!(
+        progress::examine(&early).unwrap()["diagnostic"]["result"],
+        "not_established"
+    );
+}
+
+#[test]
+fn a_dialect_mismatch_is_not_a_diagnostic_acquisition_miss() {
+    for suffix in ["0008", "0072"] {
+        let healthy = capture(&format!("P.churn.{suffix}"));
+        let mutant = capture(&format!("P.immediate.{suffix}"));
+        for (source, target) in [(&healthy, &mutant), (&mutant, &healthy)] {
+            let mut rows = source.rows.clone();
+            rows[0] = target.rows[0].clone();
+            let i = source.projection.interval.unwrap() - 1;
+            rows[i] = target.rows[i].clone();
+            let swapped = Tape::read(&tape::encode(&rows)).unwrap();
+            let r = progress::examine(&swapped).unwrap();
+            assert_eq!(r["premises"]["status"], "established");
+            assert!(r["trace"]["fault"].is_object());
+            if r["case"]["family"] == "P.immediate" {
+                assert_eq!(r["verdict"], "not_established");
+                assert_eq!(r["diagnostic"]["result"], "not_established");
+            } else {
+                assert_eq!(r["verdict"], "outcome_miss");
+            }
+            assert!(replay::timed(&swapped, Mode::Strict, scenarios::timed_factory).is_err());
+        }
+    }
+}

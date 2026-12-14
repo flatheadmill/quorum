@@ -220,13 +220,16 @@ impl Paxos {
         self.seen = self.seen.max(Some(b));
         let top = self.seen == Some(b);
         let preempt = active.is_some_and(|old| b > old);
-        if preempt
-            || (matches!(self.phase, Phase::Idle(_)) && top && (ready || self.grace < Some(b)))
-        {
+        if preempt && self.cfg.immediate {
+            self.phase = Phase::Idle(later(now, 1));
+            return;
+        }
+        let grant = !self.cfg.immediate && self.grace < Some(b);
+        if preempt || (matches!(self.phase, Phase::Idle(_)) && top && (ready || grant)) {
             // Dropping the old phase discards allocated attempts, not the
             // unallocated FIFO nor this life's high-water.
             self.idle(now);
-            if top {
+            if top && !self.cfg.immediate {
                 self.grace = Some(b);
             }
         }

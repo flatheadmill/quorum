@@ -5,7 +5,7 @@ use crate::paxos_time::wire::Message;
 use crate::tape::Event;
 
 fn controls(c: &Cell, s: u64) -> Vec<Value> {
-    if c.churn() {
+    if c.race() {
         let mut a = vec![
             json!([0, "spawn", 0]),
             json!([0, "crash", 0, null]),
@@ -197,7 +197,7 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
         .collect();
     let promises: Vec<_> = f.promises.iter().filter(|(_, s)| s.line < marker).collect();
     let mut report = json!({"marker":marker,"control_lines":observed,"cuts":cuts,"earlier_reservations":old,"opening_promises":promises,"t0_boundary":w.boundary(t0)});
-    if c.cold() || c.churn() {
+    if c.cold() || c.race() {
         // The final Start belongs to the opening, including for the
         // deliberately broken publisher. Producing an arm is not setup.
         let starts: Vec<_> = w.rows[..w.marker - 1]
@@ -211,7 +211,7 @@ pub(super) fn inspect(w: &Window, c: &Cell, f: &Facts) -> Value {
             || !w.opening.pending.is_empty()
             || !w.opening.arrived.is_empty()
         {
-            let kind = if c.churn() {
+            let kind = if c.race() {
                 "staggered_opening"
             } else {
                 "cold_opening"

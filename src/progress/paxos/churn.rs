@@ -68,7 +68,7 @@ fn schedule<'a>(rows: &'a [Event], input: &Event) -> Option<&'a Event> {
     })
 }
 
-fn opportunity(w: &Window, f: &Facts, node: NodeId, due: u64) -> Value {
+fn opportunity(w: &Window, f: &Facts, node: NodeId, due: u64, immediate: bool) -> Value {
     let rows = w.outcome();
     let n = node.0;
     let start = rows[..w.marker - 1]
@@ -84,10 +84,11 @@ fn opportunity(w: &Window, f: &Facts, node: NodeId, due: u64) -> Value {
     let paused = w.case.pause.is_some_and(|(target, _, _)| target == node);
     let selection = due + u64::from(paused);
     // Before its first campaign this contender can hear only the peer's
-    // owner testimony. The first such input must replace its Idle arm.
-    // Retain later deliveries too: a heartbeat can renew a superseded arm.
+    // owner testimony. Without grace it can learn a higher floor and
+    // still launch. A checked heartbeat can replace either kind of arm.
     let mut arrivals = vec![];
-    let mut replaced = false;
+    let mut floor = None;
+    let mut replacement = None;
     for d in rows
         .iter()
         .take_while(|r| r.when <= selection)
@@ -95,22 +96,26 @@ fn opportunity(w: &Window, f: &Facts, node: NodeId, due: u64) -> Value {
     {
         let arm = schedule(rows, d);
         let packet = d.get("message_id").ok().and_then(|id| f.packets.get(&id));
-        if arrivals.is_empty() {
-            replaced = packet.is_some_and(|p| {
-                let (Message::Announce { ballot }
-                | Message::Prepare { ballot, .. }
-                | Message::Heartbeat { ballot }) = p.message
-                else {
-                    return false;
-                };
-                p.send.node != node
-                    && live(w, p.send)
-                    && p.to == node
-                    && p.delivered.is_some_and(|s| s.line == line(d) && live(w, s))
-                    && p.backing
-                        .is_some_and(|s| f.reservations.contains(&(ballot, s)))
-                    && arm.is_some_and(|r| r.fields["deadline"] == d.when + 9 + 11 * n as u64)
-            });
+        if let Some(p) = packet
+            && let Message::Announce { ballot }
+            | Message::Prepare { ballot, .. }
+            | Message::Heartbeat { ballot } = p.message
+        {
+            floor = floor.max(Some(ballot));
+            if replacement.is_none()
+                && (!immediate || matches!(p.message, Message::Heartbeat { .. }))
+            {
+                replacement = Some(
+                    floor == Some(ballot)
+                        && p.send.node != node
+                        && live(w, p.send)
+                        && p.to == node
+                        && p.delivered.is_some_and(|s| s.line == line(d) && live(w, s))
+                        && p.backing
+                            .is_some_and(|s| f.reservations.contains(&(ballot, s)))
+                        && arm.is_some_and(|r| r.fields["deadline"] == d.when + 9 + 11 * n as u64),
+                );
+            }
         }
         arrivals.push(
             json!({"dispatch":line(d),"when":d.when,"message_id":d.fields["message_id"],
@@ -127,16 +132,23 @@ fn opportunity(w: &Window, f: &Facts, node: NodeId, due: u64) -> Value {
         .iter()
         .filter(|(_, s)| s.node == node)
         .collect();
-    let (action, matched) = if !arrivals.is_empty() {
+    let (action, matched) = if let Some(replaced) = replacement {
         (
             "superseded",
             replaced && wake.is_none() && launches.is_empty(),
         )
     } else {
-        let launched = matches!((wake, launches.as_slice()),(Some(d),[(b,s)])
+        let first = Ballot(1, node);
+        let expected = if floor >= Some(first) {
+            Ballot(2, node)
+        } else {
+            first
+        };
+        let launched = (immediate || launches.len() == 1)
+            && matches!((wake, launches.first()),(Some(d),Some((b,s)))
             if d.when == selection && d.fields["input_id"] == json!(s.input)
             && d.fields["incarnation"] == json!(s.life) && live(w,*s)
-            && s.when == selection && s.line > line(d) && *b == Ballot(1,node));
+            && s.when == selection && s.line > line(d) && *b == expected);
         ("launched", launched)
     };
     json!({"node":node,"start":start.map(line),"registration":arm.map(line),"due":due,
@@ -154,9 +166,12 @@ pub(super) fn trace(w: &Window, c: &Cell, f: &Facts, winner: Option<&Epoch>) -> 
         && c.script["fires"] == json!([a, b])
         && w.case.acquire_by == bound;
     let contenders = [
-        opportunity(w, f, NodeId(1), a),
-        opportunity(w, f, NodeId(2), b),
+        opportunity(w, f, NodeId(1), a, c.immediate()),
+        opportunity(w, f, NodeId(2), b, c.immediate()),
     ];
+    if c.immediate() {
+        return super::immediate::trace(w, f, contenders, bound, arithmetic);
+    }
     let budget = contenders.iter().all(|x| x["matched"] == true)
         && f.reservations.iter().all(|(_, s)| live(w, *s))
         && (1..=2).contains(&f.reservations.len());

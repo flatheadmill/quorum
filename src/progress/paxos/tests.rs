@@ -563,3 +563,98 @@ fn the_opening_arm_and_its_supersession_need_independent_witnesses() {
     s.rows.iter_mut().find(|r| r.what == "pause").unwrap().when += 1;
     assert_eq!(s.setup(&f)["status"], "setup_not_reached");
 }
+
+// Isolate the diagnostic guards without making a different inhabitant
+// or asking projection to certify an impossible turn.
+fn diagnostic(s: &Sample, f: &Facts, premises: &str, setup: &str) -> Value {
+    let w = s.window();
+    let (mut a, winner) = authority(&w, s.cell, f);
+    a["conclusion"] = json!(conclusion(
+        premises,
+        setup,
+        a["observation"].as_str().unwrap(),
+        false,
+        false
+    ));
+    let mut r = json!({"premises":{"status":premises},"setup":{"status":setup},
+        "acquisition":a,"trace":trace(&w,s.cell,f,winner),"verdict":"not_established"});
+    immediate::diagnose(&w, f, &mut r);
+    r
+}
+
+#[test]
+fn a_miss_requires_the_script_and_host_even_when_both_timers_match() {
+    let s = Sample::capture("P.immediate.0072");
+    let f = s.evidence();
+    let read = |premises, setup| diagnostic(&s, &f, premises, setup);
+    assert_eq!(
+        read("established", "established")["diagnostic"]["result"],
+        "miss"
+    );
+    for r in [
+        read("failed", "established"),
+        read("established", "setup_not_reached"),
+    ] {
+        assert_eq!(r["trace"]["observed"], true);
+        assert_eq!(r["diagnostic"]["result"], "not_established");
+    }
+}
+
+#[test]
+fn a_later_account_fault_invalidates_a_matching_first_change() {
+    let s = Sample::capture("P.immediate.0072");
+    let mut f = s.evidence();
+    f.fault = Some(json!({"line":f.preemptions.last().unwrap().line,"reason":"unchecked answer"}));
+    let r = diagnostic(&s, &f, "established", "established");
+    assert_eq!(r["trace"]["first_timer_change"]["matched"], true);
+    assert_eq!(r["trace"]["observed"], false);
+    assert_eq!(r["diagnostic"]["result"], "not_established");
+}
+
+#[test]
+fn the_changed_arm_and_the_contact_that_cancels_a_wake_both_matter() {
+    for id in ["P.immediate.0072", "P.immediate.0008"] {
+        let mut s = Sample::capture(id);
+        let f = s.evidence();
+        let t = s.trace(&f);
+        let displaced = t["first_timer_change"]["kind"] == "preempted";
+        let arm = if displaced {
+            &t["first_timer_change"]["schedule"]
+        } else {
+            &t["contenders"][0]["deliveries"][2]["schedule"]
+        };
+        let fields = &mut s.rows[arm.as_u64().unwrap() as usize - 1].fields;
+        let due = fields["deadline"].as_u64().unwrap();
+        fields.insert("deadline".into(), json!(due + 1));
+        let r = diagnostic(&s, &f, "established", "established");
+        assert_eq!(r["trace"]["first_timer_change"]["matched"], !displaced);
+        assert_eq!(r["trace"]["contenders"][0]["matched"], displaced);
+        assert_eq!(r["diagnostic"]["result"], "not_established");
+    }
+}
+
+#[test]
+fn missing_end_coverage_is_an_acquisition_miss_without_a_second_launch() {
+    let s = Sample::capture("P.immediate.0008");
+    let mut f = s.evidence();
+    let before = diagnostic(&s, &f, "established", "established");
+    assert_eq!(before["diagnostic"]["result"], "hit");
+    f.epochs[0].beats.retain(|(_, send)| send.when <= 140);
+    let r = diagnostic(&s, &f, "established", "established");
+    let d = &r["diagnostic"];
+    assert_eq!(d["result"], "miss");
+    assert_eq!(r["trace"]["launch_budget"], true);
+    assert_eq!(
+        d["first_failed_obligation"]["kind"],
+        "sustained_acquisition"
+    );
+    assert_eq!(
+        d["first_failed_obligation"]["line"],
+        d["acquisition_failure_line"]
+    );
+    assert_eq!(
+        d["acquisition_failure_line"],
+        r["acquisition"]["horizon_boundary"]
+    );
+    assert!(r["acquisition"]["sustained"].is_null());
+}

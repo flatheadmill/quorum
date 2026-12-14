@@ -61,15 +61,19 @@ impl Cell {
     pub fn failover(&self) -> bool {
         self.family == "P.failover"
     }
-    pub fn churn(&self) -> bool {
-        self.family == "P.churn"
+    pub fn immediate(&self) -> bool {
+        self.family == "P.immediate"
+    }
+    pub fn race(&self) -> bool {
+        self.family == "P.churn" || self.immediate()
     }
     fn colocated(&self) -> bool {
-        self.cold() || self.failover() || self.orphan() || self.churn()
+        self.cold() || self.failover() || self.orphan() || self.race()
     }
     pub fn config(&self) -> Config {
         Config {
             case: self.id.clone(),
+            immediate: self.immediate(),
             initial_round: 1,
             from_slot: Slot(0),
             proposers: (0..3).map(NodeId).collect(),
@@ -93,6 +97,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .chain(include_str!("colocated-b.jsonl").lines())
         .chain(include_str!("split-b.jsonl").lines())
         .chain(include_str!("churn-b.jsonl").lines())
+        .chain(include_str!("immediate-b.jsonl").lines())
         .chain(include_str!("controls.jsonl").lines())
         .chain([EXTRA])
         .map(|row| {
@@ -225,7 +230,7 @@ fn dead_campaigner(w: &mut Simulator, c: &Cell) -> Result<u64> {
 
 fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
     let old = NodeId(0);
-    if c.churn() {
+    if c.race() {
         w.spawn(old)?;
         w.crash(old)?;
         w.spawn(NodeId(2))?;

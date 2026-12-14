@@ -2,6 +2,7 @@
 //! winner is a trace assertion, never an eligibility predicate.
 mod churn;
 mod controls;
+mod immediate;
 mod setup;
 mod split;
 #[cfg(test)]
@@ -43,7 +44,7 @@ fn contract(c: &Cell) -> Case {
         drain: c.drain,
         members,
         live,
-        pause: if c.churn() {
+        pause: if c.race() {
             churn::pause(c)
         } else {
             (c.script["pause"] == 0).then_some((NodeId(0), 8, 9))
@@ -105,7 +106,7 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
     for e in f.epochs.iter().filter(|e| e.ready.line > w.marker as u64) {
         // Count all locally open epochs before filtering for eligibility.
         // Otherwise the highest ballot would be unique by construction.
-        if c.churn() && !churn::retired(e) {
+        if c.race() && !churn::retired(e) {
             open_ready.push(e.ready);
         }
         let (serving, peers) = coverage(e, c, w.case.horizon);
@@ -117,7 +118,7 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
         let timely = e.ready.when <= w.case.acquire_by;
         let mut continuous = serving && !lost;
         let mut candidate = json!({"epoch":e,"timely":timely,"service":peers});
-        if c.churn() {
+        if c.race() {
             let fresh = churn::fresh_quorum(w, f, e);
             let higher = f.reservations.iter().find(|(b, _)| *b > e.ballot);
             eligible &= fresh && !lost && higher.is_none();
@@ -134,9 +135,8 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
     }
     // Uniqueness is about service through the horizon, not which Ready
     // appeared first. A later rival cannot be ignored by the deadline.
-    let winner = match sustained.as_slice() {
-        [e] if e.ready.when <= w.case.acquire_by
-            && (!c.churn() || open_ready.len() == 1)
+    let final_service = match sustained.as_slice() {
+        [e] if (!c.race() || open_ready.len() == 1)
             && f.fault.is_none()
             && w.boundary(w.case.horizon).is_some() =>
         {
@@ -144,6 +144,7 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
         }
         _ => None,
     };
+    let winner = final_service.filter(|e| e.ready.when <= w.case.acquire_by);
     let observation = if winner.is_some() {
         "met"
     } else if w.boundary(w.case.horizon).is_none() {
@@ -153,8 +154,12 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
     };
     let mut report = json!({"observation":observation,"candidates":candidates,"winner":winner.map(|e|e.ready),"ballot":winner.map(|e|e.ballot),
         "by":w.case.acquire_by,"deadline_boundary":w.boundary(w.case.acquire_by),"horizon_boundary":w.boundary(w.case.horizon)});
-    if c.churn() {
+    if c.race() {
         report["open_ready"] = json!(open_ready);
+    }
+    if c.immediate() {
+        // Keep a late sustained owner visible without extending the bound.
+        report["sustained"] = json!(final_service.map(|e| e.ready));
     }
     (report, winner)
 }
@@ -251,7 +256,7 @@ fn work(w: &Window, c: &Cell, f: &Facts) -> (Value, Value) {
 }
 
 fn trace(w: &Window, c: &Cell, f: &Facts, winner: Option<&Epoch>) -> Value {
-    if c.churn() {
+    if c.race() {
         return churn::trace(w, c, f, winner);
     }
     if c.control() {
@@ -406,6 +411,10 @@ fn assess(w: Window<'_>, c: &Cell, mut r: Value) -> Result<Value> {
         "not_established"
     } else if setup["status"] != "established" {
         "setup_not_reached"
+    } else if c.immediate() {
+        // Only diagnose can count this control. A wrong timer dialect or
+        // an unchecked suffix cannot stand in for an acquisition miss.
+        "not_established"
     } else if obligations_met(&acquisition, &knowledge, &open, &trace) {
         "satisfied"
     } else {
@@ -419,6 +428,9 @@ fn assess(w: Window<'_>, c: &Cell, mut r: Value) -> Result<Value> {
     r["trace"] = trace;
     if c.control() {
         controls::check(&w, c, &mut r);
+    }
+    if c.immediate() {
+        immediate::diagnose(&w, &f, &mut r);
     }
     Ok(r)
 }

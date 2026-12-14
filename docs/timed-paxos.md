@@ -16,10 +16,9 @@ $q replay orphan.jsonl
 
 The revision B declarations cover 16 P.cold, 32 P.failover, 8 P.orphan,
 24 P.dead-campaigner and one each of P.sparse, P.hidden-one, P.hidden-two
-and P.nack-first, plus 168 P.churn. Compact declaration lines without LF
-are the opening marker hash inputs. The four disjoint files hold 252 of
-420 identities. There is no claim about the
-remaining cells or general liveness.
+and P.nack-first, plus 168 P.churn and 168 P.immediate. Compact declaration
+lines without LF are the opening marker hash inputs. The five disjoint
+files hold 420 identities, including diagnostics, not 420 success claims.
 
 **Colocated service.** In cold starts the last Start is part of the opening.
 For the paused rows withhold the first rank-zero Wake at 9: pause after
@@ -47,6 +46,38 @@ eligibility. Other owners must have stepped down or died with no later
 heartbeat **send**; later delivery of an earlier send is harmless. Only a
 unique sustained epoch by max(s+20,31)+7 earns authority. Tick 150 closes service;
 the next three advances do not extend the outcome window.
+
+**Immediate control.** Pair P.immediate with P.churn by suffix. Keep
+the opening, pause, draw rule, bound and owner test. Only the header
+configuration with `immediate: true` disables Idle campaign grace and
+sets acquisition to now+1 on preemption. An Idle proposer still learns
+the ballot floor. Fresh checked serving contact still renews patience.
+Every admitted Send consumes its own draw; divergent traffic need not
+match the other history.
+
+`trace.first_timer_change` cites the first altered timer decision. It is
+not a failed obligation. Read `diagnostic.result` for the bounded
+acquisition hit or miss. A second launch by one contender can violate
+the trace budget before the acquisition deadline; see
+`first_failed_obligation` and the separate `acquisition_failure_line`.
+A late Ready can be transient or continue serving: compare
+`diagnostic.late_ready` with `acquisition.sustained`. Neither extra
+campaigns nor periodic traffic are unresolved client work.
+
+Only fully observed diagnostics with established premises and consistent
+answers count. Report every row and require at least one real acquisition
+miss. An account fault, extra launch or incomplete host tail cannot
+supply that miss. Count only `verdict: diagnostic`; a wrong dialect or
+an account fault on an otherwise complete valid script leaves the verdict
+`not_established`. A failed host premise gives `no_conclusion`.
+
+Why the launch count can mislead: with only two live voters, a displaced
+proposer's own Promise must reach the rival before its ready heartbeat
+can come back. Those two legs cannot beat a one-tick reacquisition.
+The observed repeated launches and misses therefore coincide in these
+races, but are separate judgments. Withhold the last heartbeats from
+an otherwise timely owner and it can miss without a second launch.
+These controls make no general liveness claim.
 
 **Split authority.** P.dead-campaigner offsets belong to the completed
 effect cut of 1, not the old death at 40, a timer deadline or the winner.

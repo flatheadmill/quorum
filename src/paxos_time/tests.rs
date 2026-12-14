@@ -127,6 +127,64 @@ impl Boundary {
 }
 
 #[test]
+fn immediate_idle_still_learns_and_checked_contact_still_buys_patience() {
+    let c = cases::cell("P.immediate.0000").unwrap().config();
+    let mut p = Boundary::new(c.clone(), &[]);
+    assert_eq!(p.turn(0, Event::Start).1, arm(9));
+    let b = ballot(1, 2);
+    p.quiet(8, msg(2, Announce { ballot: b }));
+    let (out, s) = p.turn(9, Event::Wake);
+    assert_eq!(
+        out[0],
+        Desire::Save {
+            record: saved(ballot(2, 0))
+        }
+    );
+    assert_eq!(s, arm(17));
+    let mut p = Boundary::new(c, &[]);
+    p.turn(0, Event::Start);
+    let (out, s) = p.turn(
+        9,
+        msg(
+            2,
+            Prepare {
+                ballot: b,
+                from_slot: Slot(0),
+            },
+        ),
+    );
+    assert_eq!(s, None);
+    assert_eq!(sends(&out), [(2, "promise".into(), None)]);
+    assert_eq!(
+        p.turn(9, msg(2, Heartbeat { ballot: b })),
+        (vec![], arm(18))
+    );
+}
+
+#[test]
+fn immediate_preemption_is_one_tick_even_when_the_watermark_is_not_new() {
+    let c = cases::cell("P.immediate.0000").unwrap().config();
+    let old = ballot(1, 0);
+    let a = ballot(2, 0);
+    let b = ballot(3, 2);
+    for evidence in [
+        msg(2, Announce { ballot: b }),
+        nack(a, b),
+        msg(2, Heartbeat { ballot: b }),
+    ] {
+        let mut p = Boundary::new(c.clone(), &[saved(old)]);
+        p.start(0, a);
+        p.quiet(10, nack(old, b));
+        assert_eq!(p.turn(11, evidence), (vec![], arm(12)));
+        p.quiet(11, msg(2, Announce { ballot: b }));
+        assert_eq!(
+            p.turn(12, msg(2, Heartbeat { ballot: b })),
+            (vec![], arm(21))
+        );
+    }
+}
+
+#[test]
 fn old_nack_poison_does_not_mask_preemption_or_spend_grace() {
     let (old, active, top) = (ballot(1, 0), ballot(2, 0), ballot(4, 2));
     for ready in [false, true] {
