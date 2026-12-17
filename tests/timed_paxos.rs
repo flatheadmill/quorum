@@ -394,6 +394,81 @@ fn dead_campaigner_offsets_are_from_the_cited_cut_never_the_winner() {
         assert_eq!(progress::examine(&p).unwrap()["verdict"], "not_established");
     }
 }
+
+#[test]
+fn a_missed_arm_then_a_clean_crash_is_not_a_campaign_cut() -> quorum::Result<()> {
+    use quorum::{InputId, NodeId, Simulator};
+
+    let name = "P.dead-campaigner.0000";
+    let native = capture(name);
+    let good = progress::examine(&native)?;
+    assert_eq!(good["verdict"], "satisfied");
+    let wake = InputId(38);
+    assert_eq!(good["anchor"]["when"], 60);
+    assert_eq!(good["anchor"]["input"], json!(wake));
+    assert_eq!(good["anchor"]["completed"], 3);
+    assert_eq!(native.projection.abandoned[&wake].len(), 4);
+    let marker = &native.rows[native.projection.interval.unwrap() - 1];
+
+    // One input early: the last heartbeat at 40 goes to 2, not 1.
+    // The same Wake still runs at 60; let it finish, then kill 1.
+    let mut w = Simulator::timed(
+        scenarios::header(name)?,
+        Box::new(io::sink()),
+        scenarios::timed_factory,
+    )?;
+    w.spawn_all()?;
+    w.run(39)?;
+    w.arm_crash(NodeId(1), InputId(37), 3)?;
+    let arm = w.crash_arm().unwrap();
+    w.run(40)?;
+    w.crash(NodeId(0))?;
+    assert_eq!(w.check_projection()?.overtaken_arm(), Some(arm));
+    w.run(60)?;
+    w.crash(NodeId(1))?;
+    w.open_interval(&marker.get::<String>("case_sha256")?)?;
+    w.run(60 + 134)?;
+    w.finalize("horizon")?;
+    w.check_projection()?;
+    let twin = Tape::read(&tape::encode(w.rows()))?;
+    for t in [&native, &twin] {
+        let report = replay::timed(t, Mode::Strict, scenarios::timed_factory)?;
+        assert_eq!(report.uncertified_answers, 0);
+        assert_eq!(report.tail, "finalized");
+    }
+    let p = &twin.projection;
+    assert_eq!(p.overtaken_arm(), Some(arm));
+    assert_eq!(p.timed_inputs[&arm.input_id].to, NodeId(2));
+    assert_eq!(p.timed_inputs[&wake], native.projection.timed_inputs[&wake]);
+    assert_eq!(p.timed_inputs[&wake].event, quorum::time::Event::Wake);
+    assert_eq!(p.timed_inputs[&wake].to, NodeId(1));
+    assert_eq!(
+        p.answers[&wake].desires,
+        native.projection.answers[&wake].desires
+    );
+    assert_eq!(
+        p.answers[&wake].schedule,
+        native.projection.answers[&wake].schedule
+    );
+    assert!(p.abandoned.is_empty());
+    let at = p.interval.unwrap();
+    assert_eq!(twin.rows[at - 1].fields, marker.fields);
+    let crash = &twin.rows[at - 2];
+    assert_eq!((crash.what.as_str(), crash.when), ("crash", 60));
+    assert_eq!(crash.get::<NodeId>("node")?, NodeId(1));
+    assert_eq!(crash.fields["cut"], json!(null));
+    assert_eq!(twin.rows[at - 1].when, marker.when);
+
+    let r = progress::examine(&twin)?;
+    assert_eq!(r["setup"]["marker"], at);
+    assert_eq!(r["setup"]["status"], "setup_not_reached");
+    assert_eq!(r["setup"]["reason"], "missing campaign cut of 1");
+    assert_eq!(r["verdict"], "setup_not_reached");
+    assert!(r.get("anchor").is_none());
+    assert_eq!(r["acquisition"]["conclusion"], "not_established");
+    Ok(())
+}
+
 #[test]
 fn the_nack_dispatch_not_the_announcement_spends_grace() {
     let t = capture("P.nack-first.0000");

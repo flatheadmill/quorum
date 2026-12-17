@@ -453,3 +453,82 @@ fn unsupported_answer_preserves_host_facts_and_readable_prefix() {
     assert_eq!(r["knowledge"]["conclusion"], "invalid_evidence");
     assert_eq!(r["open_work"]["status"], "not_established");
 }
+
+#[test]
+fn neither_reader_can_substitute_clean_death_for_a_full_answer_cut() -> quorum::Result<()> {
+    for (name, at, client) in [
+        ("R.pair.0000", 30, json!("x")),
+        ("P.orphan.0000", 40, json!({"type":"propose","value":"v"})),
+    ] {
+        let native = scenarios::capture(name, Box::new(io::sink()))?;
+        let cut = read(native.rows());
+        let marker = cut.projection.interval.unwrap() - 1;
+        let owner = NodeId(0);
+
+        // Target one input too late. All three results still publish, but
+        // the owner dies cleanly and another process gets the named input.
+        let mut w = Simulator::timed(
+            scenarios::header(name)?,
+            Box::new(io::sink()),
+            scenarios::timed_factory,
+        )?;
+        w.spawn_all()?;
+        w.run(at)?;
+        let client_id = w.next_input_id();
+        w.arm_crash(owner, quorum::InputId(client_id.0 + 1), 3)?;
+        let arm = w.crash_arm().unwrap();
+        w.client_message(owner, client)?;
+        w.crash(owner)?;
+        w.open_interval(&cut.rows[marker].get::<String>("case_sha256")?)?;
+        w.run(native.tick())?;
+        w.finalize("horizon")?;
+        w.check_projection()?;
+        let clean = read(w.rows());
+        for t in [&cut, &clean] {
+            let r = replay::timed(t, Mode::Strict, scenarios::timed_factory)?;
+            assert_eq!(r.uncertified_answers, 0);
+            assert_eq!(r.tail, "finalized");
+            assert!(t.projection.abandoned.is_empty());
+        }
+
+        // Every dispatch, result, marker and subsequent outcome is identical.
+        assert_eq!(cut.rows.len(), clean.rows.len());
+        let changed: Vec<_> = cut
+            .rows
+            .iter()
+            .zip(&clean.rows)
+            .filter(|(a, b)| a != b)
+            .map(|(r, _)| r.what.as_str())
+            .collect();
+        assert_eq!(changed, ["arm_crash", "crash", "finalize"]);
+        assert_eq!(clean.projection.overtaken_arm(), Some(arm));
+        assert_eq!(
+            cut.rows[marker - 1].fields["cut"]["input_id"],
+            json!(client_id)
+        );
+        assert_eq!(cut.rows[marker - 1].fields["cut"]["completed_results"], 3);
+        assert_eq!(clean.rows[marker - 1].fields["cut"], json!(null));
+        assert_eq!(progress::examine(&cut)?["verdict"], "satisfied");
+        let r = progress::examine(&clean)?;
+        established(&r);
+        assert_eq!(r["verdict"], "setup_not_reached");
+        let setup = &r["setup"];
+        assert_eq!(setup["status"], "setup_not_reached");
+        let expected = json!([at, "crash", 0, 3]);
+        let observed = json!([at, "crash", 0, null]);
+        // Crash immediately precedes the marker; its one-based line is marker.
+        if name == "R.pair.0000" {
+            assert_eq!(setup["controls"][5], marker);
+            assert_eq!(
+                setup["failures"],
+                json!([{"ordinal":6,"reason":"bench control","expected":expected,"observed":[marker,observed]}])
+            );
+        } else {
+            assert_eq!(
+                setup["faults"],
+                json!([{"line":marker,"expected":expected,"actual":observed}])
+            );
+        }
+    }
+    Ok(())
+}

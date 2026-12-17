@@ -333,11 +333,22 @@ fn cuts_count_publications_and_retire_them_even_after_the_last_result() {
 
 #[test]
 fn interrupted_message_and_wake_cannot_leave_a_duty_for_the_next_life() {
-    for event in ["replace", "clear", "wake", "contact"] {
+    for (event, at) in [
+        ("replace", 1),
+        ("clear", 2),
+        ("replace", 3),
+        ("clear", 3),
+        ("wake", 3),
+        ("contact", 3),
+    ] {
         for completed in 0..=if event == "wake" { 2 } else { 1 } {
             let mut w = fixture();
             w.spawn_all().unwrap();
-            w.run(3).unwrap();
+            if at == 2 {
+                w.run(1).unwrap();
+                w.client_message(OWNER, "replace").unwrap();
+            }
+            w.run(at).unwrap();
             if event == "contact" {
                 w.client_message(PEER, "contact").unwrap();
             }
@@ -346,6 +357,17 @@ fn interrupted_message_and_wake_cannot_leave_a_duty_for_the_next_life() {
                 w.client_message(OWNER, event).unwrap();
             } else {
                 w.step().unwrap();
+            }
+            if at <= 2 {
+                let crash = index(w.rows(), at, "crash", "node");
+                let before = Projection::from_rows(&w.rows()[..crash]).unwrap();
+                let expected = match (at, completed) {
+                    (1, 0) => Some(LocalTime(4)),
+                    (1, 1) | (2, 0) => Some(LocalTime(6)),
+                    (2, 1) => None,
+                    _ => unreachable!(),
+                };
+                assert_eq!(before.clocks[&OWNER].registration, expected);
             }
             assert!(w.crash_arm().is_none());
             assert!(!w.check_projection().unwrap().clocks.contains_key(&OWNER));
@@ -363,9 +385,235 @@ fn interrupted_message_and_wake_cannot_leave_a_duty_for_the_next_life() {
             w.finalize("horizon").unwrap();
             let tape = replayed(&w);
             assert_eq!(tape.projection.incarnations[&OWNER], Incarnation(2));
-            assert_eq!(wakes(w.rows()).len(), if event == "wake" { 2 } else { 1 });
+            let actual = wakes(w.rows());
+            match event {
+                "wake" => assert_eq!(actual, [(4, 4), (8, 8)]),
+                "contact" => assert_eq!(actual, [(8, 8)]),
+                _ => assert_eq!(actual, [(at + 4, at + 4)]),
+            }
         }
     }
+}
+
+fn replay_each_prefix(w: &Simulator) -> Result<()> {
+    w.check_projection()?;
+    let mut p = Projection::default();
+    for (i, row) in w.rows().iter().enumerate() {
+        p.apply(row)?;
+        let t = Tape::read(&tape::encode(&w.rows()[..=i]))?;
+        let report = replay::timed(&t, Mode::Strict, scenarios::timed_factory)?;
+        assert_eq!(report.tail, p.tail());
+        if p.tail() == "finalized" {
+            assert_eq!(report.uncertified_answers, 0);
+        }
+        assert_eq!(t.projection.account(), p.account());
+        // Check before Start's own publication can mask an inherited arm.
+        if row.what == "recover" {
+            assert_eq!(p.clocks[&row.get::<NodeId>("node")?].registration, None);
+        }
+        if row.what == "dispatch" && row.why == "start" {
+            assert_eq!(p.clocks[&row.get::<NodeId>("to")?].registration, None);
+        }
+    }
+    assert_eq!(p.tail(), "finalized");
+    Ok(())
+}
+
+#[test]
+fn one_late_wake_services_both_duties_and_can_be_cut_after_each_effect() -> Result<()> {
+    for cut in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let mut w = fixture();
+        w.spawn_all()?;
+        w.client_message(OWNER, "both")?;
+        w.run(3)?;
+        w.pause(OWNER)?;
+        w.run(7)?;
+        assert_eq!(
+            w.check_projection()?.clocks[&OWNER].registration,
+            Some(LocalTime(4))
+        );
+        w.resume(OWNER)?;
+        let id = w.next_input_id();
+        if let Some(count) = cut {
+            w.arm_crash(OWNER, id, count)?;
+        }
+        w.step()?;
+        assert_eq!(wakes(w.rows()), [(8, 8)]);
+        let p = w.check_projection()?;
+        let a = &p.answers[&id];
+        assert_eq!(a.desires.len(), 2);
+        for ((_, effect), message) in a.desires.iter().zip(["first", "second"]) {
+            assert_eq!(
+                effect,
+                &quorum::Desire::Send {
+                    to: PEER,
+                    message: json!(message)
+                }
+            );
+        }
+        assert_eq!(a.schedule.unwrap().1.deadline, Some(LocalTime(12)));
+        let count = cut.unwrap_or(3);
+        assert_eq!(w.pending().len(), count.min(2));
+        if cut.is_some() {
+            let crash = index(w.rows(), 8, "crash", "node");
+            let before = Projection::from_rows(&w.rows()[..crash])?;
+            assert_eq!(before.tail(), "awaiting_crash");
+            assert_eq!(
+                before.clocks[&OWNER].registration,
+                (count == 3).then_some(LocalTime(12))
+            );
+            assert_eq!(w.rows()[crash].fields["cut"]["completed_results"], count);
+            assert_eq!(p.abandoned.get(&id).map_or(0, Vec::len), 3 - count);
+            assert!(!p.clocks.contains_key(&OWNER));
+            // Do not let a new Start also arm 12 and hide an inherited duty.
+            w.run(10)?;
+            w.recover(OWNER)?;
+        }
+        w.run(14)?;
+        // The old sends survive their sender, the old duties do not.
+        let received: Vec<_> = w
+            .rows()
+            .iter()
+            .filter(|r| r.when == 9 && r.what == "arrive")
+            .map(|r| r.get::<String>("message").unwrap())
+            .collect();
+        assert_eq!(received, ["first", "second"][..count.min(2)]);
+        let sends: Vec<_> = w
+            .rows()
+            .iter()
+            .filter(|r| r.when > 8 && r.what == "result" && r.why == "send")
+            .map(|r| (r.when, r.get::<String>("message").unwrap()))
+            .collect();
+        if cut.is_some() {
+            assert_eq!(wakes(w.rows()), [(8, 8), (14, 14)]);
+            assert_eq!(sends, [(14, "first".into())]);
+        } else {
+            assert_eq!(wakes(w.rows()), [(8, 8), (12, 12), (14, 14)]);
+            assert_eq!(sends, [(12, "first".into()), (14, "second".into())]);
+        }
+        w.finalize("horizon")?;
+        replay_each_prefix(&w)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn paused_death_retires_the_clock_and_preserves_drop_or_delivery_ancestry() -> Result<()> {
+    for (envelope, hold) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut w = fixture();
+        w.spawn_all()?;
+        w.run(3)?;
+        w.pause(OWNER)?;
+        if envelope {
+            w.client_message(PEER, "noise")?;
+        }
+        w.run(6)?;
+        assert_eq!(w.pending().len(), usize::from(envelope));
+        // The unheld envelope must drop at 7. In the second pair hold
+        // this edge for that one advance, so it can reach the successor.
+        if hold {
+            w.partition(PEER, OWNER, 2)?;
+        }
+        w.crash(OWNER)?;
+        w.run(7)?;
+        assert!(!w.check_projection()?.clocks.contains_key(&OWNER));
+        w.recover_with(
+            OWNER,
+            Start {
+                offset: 7,
+                cut: None,
+            },
+        )?;
+        let start = &w.rows()[index(w.rows(), 7, "dispatch", "start")];
+        assert_eq!(start.get::<Incarnation>("incarnation")?, Incarnation(1));
+        assert_eq!(start.get::<u64>("observed_at")?, 14);
+        assert_eq!(
+            w.check_projection()?.clocks[&OWNER].registration,
+            Some(LocalTime(18))
+        );
+        w.run(11)?;
+        w.finalize("horizon")?;
+        replay_each_prefix(&w)?;
+        let rows = w.rows();
+        assert_eq!(wakes(rows), [(11, 18)]);
+        let arrivals: Vec<_> = rows.iter().filter(|r| r.what == "arrive").collect();
+        let drops: Vec<_> = rows.iter().filter(|r| r.what == "drop").collect();
+        assert_eq!(arrivals.len(), usize::from(envelope && hold));
+        assert_eq!(drops.len(), usize::from(envelope && !hold));
+        if envelope {
+            let send = &rows[index(rows, 3, "result", "send")];
+            let disposition = if hold {
+                let receipt = &rows[index(rows, 8, "dispatch", "message")];
+                assert_eq!(arrivals[0].when, 8);
+                assert_eq!(receipt.fields["to_incarnation"], 1);
+                assert_eq!(
+                    receipt.fields["message_id"],
+                    arrivals[0].fields["message_id"]
+                );
+                arrivals[0]
+            } else {
+                assert_eq!(drops[0].when, 7);
+                assert_eq!(drops[0].fields["reason"], "crashed_recipient");
+                drops[0]
+            };
+            assert_eq!(disposition.fields["message_id"], send.fields["message_id"]);
+            assert_eq!(
+                disposition.fields["parent_desire_id"],
+                send.fields["desire_id"]
+            );
+            assert_eq!(disposition.fields["send_tick"], 3);
+        }
+
+        // The successor's own arm is not due. A stale second duty
+        // cannot justify an early Wake under the new incarnation.
+        let end = index(rows, 9, "advance", "tick");
+        let mut bad = rows[..end].to_vec();
+        let mut wake = rows[index(rows, 11, "dispatch", "wake")].clone();
+        wake.seq = end as u64;
+        wake.when = 8;
+        wake.fields["observed_at"] = json!(15);
+        assert_eq!(wake.fields["incarnation"], 1);
+        bad.push(wake);
+        rejected(&bad, "without a due registration");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_silent_start_cannot_mask_an_inherited_registration() -> Result<()> {
+    let mut w = fixture();
+    w.spawn(PEER)?;
+    w.run(4)?;
+    w.client_message(PEER, "arm")?;
+    w.pause(PEER)?;
+    w.run(6)?;
+    assert_eq!(
+        w.check_projection()?.clocks[&PEER].registration,
+        Some(LocalTime(8))
+    );
+    w.crash(PEER)?;
+    w.run(7)?;
+    let start = w.next_input_id();
+    w.recover(PEER)?;
+    let p = w.check_projection()?;
+    assert_eq!(p.answers[&start].incarnation, Incarnation(1));
+    assert!(p.answers[&start].schedule.is_none());
+    assert_eq!(p.clocks[&PEER].registration, None);
+    w.run(8)?;
+    assert!(wakes(w.rows()).is_empty());
+
+    // Use the successor's own dispatch fields at the predecessor's deadline.
+    let mut bad = w.rows().to_vec();
+    let mut wake = bad[index(&bad, 7, "dispatch", "start")].clone();
+    wake.seq = bad.len() as u64;
+    wake.when = 8;
+    wake.why = "wake".into();
+    wake.fields["input_id"] = json!(w.next_input_id());
+    wake.fields["observed_at"] = json!(8);
+    bad.push(wake);
+    rejected(&bad, "without a due registration");
+    w.finalize("horizon")?;
+    replay_each_prefix(&w)
 }
 
 fn rejected(rows: &[Event], expected: &str) {
