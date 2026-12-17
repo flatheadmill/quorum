@@ -679,3 +679,50 @@ fn return_continuity_is_not_fresh_authority_and_needs_the_host_tail() {
         }
     }
 }
+
+#[test]
+fn two_recoveries_do_not_buy_a_second_attempt() {
+    let t = capture("P.retry");
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["scope"], "supplement");
+    assert_eq!(r["verdict"], "supplement_verified");
+    assert_eq!(r["trace"]["reservations"], json!([[1, 0]]));
+    let first = &r["acquisition"];
+    let second = &r["phase_two"];
+    for (phase, opening, due, by, through) in [(first, 11, 17, 19, 22), (second, 22, 28, 30, 53)] {
+        assert_eq!(phase["conclusion"], "satisfied");
+        assert_eq!(phase["premises"]["status"], "established");
+        assert_eq!(phase["setup"]["empty_backlog"], true);
+        assert_eq!(phase["starts_at"], opening);
+        assert_eq!(phase["host_through"], through);
+        assert_eq!(phase["retry"]["due"], due);
+        assert_eq!(phase["retry"]["status"], "retransmitted");
+        assert_eq!(phase["by"], by);
+        assert_eq!(phase["same_attempt"], true);
+        let votes = phase["observed_chains"].as_array().unwrap();
+        assert_eq!(votes.len(), 3);
+        assert_eq!(votes[0]["voter"], 3);
+        assert_eq!(votes[0]["when"], opening);
+        assert_eq!(votes[1]["voter"], 4);
+        assert_eq!(votes[1]["when"], by);
+        assert!(votes[0]["dispatch"].as_u64().unwrap() < phase["opening"].as_u64().unwrap());
+        assert!(votes[1]["request"].as_u64().unwrap() > phase["opening"].as_u64().unwrap());
+    }
+    assert_eq!(first["quorum"]["beats"], json!([]));
+    assert_eq!(first["at_close"]["settled"], true);
+    for (i, tick) in [30, 31, 31].into_iter().enumerate() {
+        let target = &r["knowledge"]["targets"][i];
+        assert_eq!(target["certified"], true);
+        assert_eq!(target["when"], tick);
+    }
+    assert_eq!(r["open_work"]["status"], "none");
+    // The first tail is complete at advance 23. The second is still owed.
+    let end = t.rows.iter().position(|e| e.when == 23).unwrap() + 1;
+    for n in [end, t.rows.len() - 1] {
+        let prefix = Tape::read(&tape::encode(&t.rows[..n])).unwrap();
+        let p = progress::examine(&prefix).unwrap();
+        assert_eq!(p["acquisition"]["conclusion"], "satisfied");
+        assert_eq!(p["verdict"], "not_established");
+        assert_eq!(p["supplement"]["verified"], false);
+    }
+}

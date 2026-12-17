@@ -34,6 +34,9 @@ pub(crate) struct Cell {
     pub digest: String,
 }
 impl Cell {
+    pub fn retry(&self) -> bool {
+        self.family == "P.retry"
+    }
     pub fn returning(&self) -> bool {
         self.family == "P.return"
     }
@@ -82,7 +85,7 @@ impl Cell {
             immediate: self.immediate(),
             initial_round: 1,
             from_slot: Slot(0),
-            proposers: (0..3).map(NodeId).collect(),
+            proposers: (0..if self.retry() { 1 } else { 3 }).map(NodeId).collect(),
             learners: (0..if self.hidden() { 2 } else { 3 }).map(NodeId).collect(),
             acceptors: if self.colocated() {
                 (0..3).map(NodeId).collect()
@@ -107,6 +110,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .chain(include_str!("controls.jsonl").lines())
         .chain([EXTRA])
         .chain(include_str!("return.jsonl").lines())
+        .chain(include_str!("retry.jsonl").lines())
         .map(|row| {
             let mut c: Cell = serde_json::from_str(row).expect("frozen cell");
             c.digest = tape::hash(row.as_bytes());
@@ -235,6 +239,17 @@ fn dead_campaigner(w: &mut Simulator, c: &Cell) -> Result<u64> {
     Ok(w.tick())
 }
 
+fn lose_pair(w: &mut Simulator, until: u64) -> Result<()> {
+    for n in [4, 5] {
+        w.crash(NodeId(n))?;
+    }
+    w.run(until)?;
+    for n in [4, 5] {
+        w.recover(NodeId(n))?;
+    }
+    Ok(())
+}
+
 fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
     let old = NodeId(0);
     if c.race() {
@@ -246,7 +261,9 @@ fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
         return Ok(0);
     }
     w.spawn_all()?;
-    if c.returning() {
+    if c.retry() {
+        lose_pair(w, 11)?;
+    } else if c.returning() {
         // Each lost life finishes just the Save. Leave the next input
         // (including a same-tick Start) to the normal world ordering.
         for (i, cut) in c.script["cuts"]
@@ -326,6 +343,11 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
         w.pause(target)?;
         w.step()?;
         w.resume(target)?;
+    }
+    if c.retry() {
+        w.run(20)?;
+        w.client_message(NodeId(0), json!({"type":"propose","value":"v"}))?;
+        lose_pair(&mut w, 22)?;
     }
     if name == QUEUE {
         for v in c.script["clients"].as_array().unwrap() {

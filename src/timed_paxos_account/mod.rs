@@ -87,7 +87,7 @@ pub(crate) struct Proposal {
     pub adopted_from: Option<Site>,
     pub sends: Vec<Site>,
     pub supports: Vec<Site>,
-    votes: BTreeMap<NodeId, Vote>,
+    pub(crate) votes: BTreeMap<NodeId, Vote>,
     pub learned: Option<Site>,
 }
 #[derive(Serialize)]

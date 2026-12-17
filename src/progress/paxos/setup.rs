@@ -116,7 +116,7 @@ fn controls(c: &Cell, s: u64) -> Vec<Value> {
     }
     a
 }
-fn control(r: &Event) -> Option<Value> {
+pub(super) fn control(r: &Event) -> Option<Value> {
     let n = r.fields.get("node");
     Some(match r.what.as_str() {
         "spawn" | "recover"

@@ -13,7 +13,33 @@ pub(super) fn measure(w: &Window) -> Result<Value> {
 // Proposer and learner lives still owe delivery and Wake service. Only
 // acceptors count toward the quorum availability premise.
 pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
+    measure_window(w, voters, Opening::Drain)
+}
+
+enum Opening {
+    Drain,
+    // The reader separately requires an empty opening. In particular,
+    // traffic generated on the opening tick cannot be due that same tick.
+    Empty { membership_through: u64 },
+}
+
+// A declared outage can start after the first horizon while its last
+// deliveries are still under observation. Continue checking every debt;
+// only the continuity of membership ends at the declared boundary.
+pub(super) fn measure_from_empty(
+    w: &Window,
+    voters: &[NodeId],
+    membership_through: u64,
+) -> Result<Value> {
+    measure_window(w, voters, Opening::Empty { membership_through })
+}
+
+fn measure_window(w: &Window, voters: &[NodeId], opening: Opening) -> Result<Value> {
     let c = w.case;
+    let membership_through = match opening {
+        Opening::Drain => u64::MAX,
+        Opening::Empty { membership_through } => membership_through,
+    };
     let mut failed = Vec::new();
     let mut witnesses = Vec::new();
     let mut registrations = BTreeMap::new();
@@ -91,6 +117,7 @@ pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
             }
         }
         if inside
+            && r.when <= membership_through
             && matches!(
                 r.what.as_str(),
                 "pause" | "resume" | "crash" | "recover" | "spawn"
@@ -149,13 +176,20 @@ pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
         if old && receipt.is_some_and(|r| line(r) < w.marker as u64) {
             continue;
         }
-        let by = if old {
+        // A pre-boundary Send at s makes the empty opening impossible,
+        // not the host late. Still check actual delivery and its bound.
+        let admitted_at_open =
+            old && matches!(opening, Opening::Empty { .. }) && c.drain == 0 && e.send_tick == c.s;
+        let by = if old && !admitted_at_open {
             c.s + c.drain
         } else {
             e.send_tick + c.link
         };
         let mut fact = json!({"send":send,"message_id":e.message_id,"from":e.from,"to":e.to,
             "old":old,"by":by,"receipt":receipt.map(line),"received_at":receipt.map(|r|r.when)});
+        if admitted_at_open {
+            fact["admitted_at_open"] = json!(true);
+        }
         if !old && !c.live.contains(&e.from) {
             // The excluded process must be silent toward the live set.
             // Holding its traffic beyond the tail does not make it silent.
@@ -169,7 +203,7 @@ pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
         };
         if missed {
             fact["deadline_evidence"] = json!(w.boundary(by).unwrap_or(w.rows.len() as u64));
-            failed.push(json!({"kind":if old {"opening_drain"} else {"delivery"},"evidence":fact}));
+            failed.push(json!({"kind":if old && !admitted_at_open {"opening_drain"} else {"delivery"},"evidence":fact}));
         }
         deliveries.push(fact);
     }

@@ -3,6 +3,7 @@
 mod churn;
 mod controls;
 mod immediate;
+mod retry;
 mod returning;
 mod setup;
 mod split;
@@ -26,7 +27,7 @@ fn contract(c: &Cell) -> Case {
     let members = c.members();
     let live = if c.id == cases::AVAILABILITY {
         vec![NodeId(0)]
-    } else if c.cold() || c.returning() {
+    } else if c.cold() || c.returning() || c.retry() {
         members.clone()
     } else if c.dead() {
         (2..=5).map(NodeId).collect()
@@ -343,7 +344,7 @@ pub(super) fn examine(t: &Tape, h: &Header) -> Result<Value> {
     let c = account::declaration(h)?;
     let mut case = contract(c);
     let mut r = json!({"version":"multi-paxos-time-progress/1","case":c,"case_sha256":c.digest,"source_sha256":t.sha256,
-        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control() || c.returning() {"supplement"}else{"matrix"},"verdict":"not_established"});
+        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control() || c.returning() || c.retry() {"supplement"}else{"matrix"},"verdict":"not_established"});
     let Some(marker) = t.projection.interval else {
         for k in ["setup", "premises", "open_work", "trace"] {
             r[k] = json!({"status":"not_established"});
@@ -389,6 +390,9 @@ pub(super) fn examine(t: &Tape, h: &Header) -> Result<Value> {
     };
     r["interval"] = json!({"marker":marker,"drain_by":case.s+case.drain,"outcomes_through":case.horizon,"host_through":end,
         "host_boundary":w.boundary(end),"observation_complete":complete});
+    if c.retry() {
+        return retry::assess(w, c, r);
+    }
     assess(w, c, r)
 }
 

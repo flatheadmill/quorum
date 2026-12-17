@@ -94,6 +94,42 @@ P.nack-first checks the simultaneous launch, the two Prepare dispatches
 at voter 3, the Nack tied to the second request, and a single replacement
 at tick 22. The announcement at 23 cannot purchase another grace period.
 
+**Retries across two outages.** P.retry uses unit delivery. Node 0 is
+the only proposer. Nodes 0, 1 and 2 learn; 3, 4 and 5 vote. Crash 4 and 5
+after Start and again after the client at 20. Recover both at 11 and 22.
+One interval row binds both windows. Read the first opening just after
+the recovery Starts at 11, the second at the end of the recovery turns
+at 22. There is no old backlog at either point.
+
+All six are required on [11,19] and [22,50]. Observe host obligations
+through 22 and 53 respectively. Neither tail extends membership past
+its window. At 19 no delivery or due registration remains. The second
+outage is not part of either progress claim.
+
+Each certificate crosses its own opening. Compare the request, fulfilled
+Save and reply dispatch of 3 with the first matching answer to the retry.
+Prepare at 9 and Accept at 20 each reach only 3. At 17 and 28 retransmit
+only to 4 and 5. The Prepare quorum dispatch at 19 establishes authority;
+there is nobody else to heartbeat. The Accepted quorum at 30 discharges
+the one proposal for slot 0. The proposer commits locally and sends Chosen
+to all three learners. Self-delivery at 31 must not duplicate its Commit.
+
+Read `acquisition` and `phase_two` for the separate premises and attempts.
+`trace` lists observed reply chains and reservations even if the account
+has stopped at a wrong answer. Those observations alone cannot certify a
+retry. A fresh ballot could also reach quorum at 19. It would not have
+the reply from 3 on the original attempt. A missing send is not a late
+delivery. Check the entire Wake answer: the right Accepts alongside new
+Prepares still fail the second phase.
+
+An eager proposer can send again while processing the first reply,
+before the recovery turns finish in the same tick. That traffic makes
+the required empty opening impossible. Report failed setup, not a
+late network: the host still owes actual delivery, never a zero-tick
+round trip. If the original Accept was absent at the second opening,
+report the observed Commits without inferring a knowledge violation
+for a window that never opened. This supplement earns no matrix credit.
+
 **Returning proposer.** The 16 P.return supplements pair each unpaused
 network with two histories of node 0. The even suffix cuts after just
 the reservation at 9. The next suffix adds an immediate recovery and a

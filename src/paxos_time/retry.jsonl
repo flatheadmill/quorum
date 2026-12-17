@@ -1,0 +1,1 @@
+{"D":0,"expect":{"accept":[20,28],"acquisition":19,"knowledge":[30,31],"open_work":"none","premise":"established","prepare":[9,17],"retry_to":[4,5]},"family":"P.retry","horizon":50,"id":"P.retry","network":[1,0,7],"s":11,"script":{"acceptors":[3,4,5],"client":[20,0,"v"],"first":[11,19],"learners":[0,1,2],"proposers":[0],"second":[22,50],"unavailable":[4,5]},"t0":11,"tail":3}
