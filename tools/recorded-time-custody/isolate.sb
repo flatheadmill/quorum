@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+(deny network* process-fork)
+(deny file-read* file-write* (subpath "/Users") (subpath "/Volumes") (subpath "/private"))
+(allow file-read* (subpath "/private/var/db/dyld") (literal (param "EXE")) (subpath (param "INPUT")))
+(allow file-read* file-write* (subpath (param "RAW")))

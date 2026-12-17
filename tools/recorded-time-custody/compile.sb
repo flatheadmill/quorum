@@ -1,0 +1,7 @@
+(version 1)
+(allow default)
+(deny network*)
+(deny file-read-data (require-all (vnode-type REGULAR-FILE)
+    (require-any (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp"))))
+(allow file-read-data (subpath (param "CARGO")) (subpath (param "RUST")) (subpath (param "SEAT")))
+(deny file-read-data (require-all (vnode-type REGULAR-FILE) (subpath (param "TOOLS"))))
