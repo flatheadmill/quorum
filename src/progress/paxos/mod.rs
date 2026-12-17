@@ -2,6 +2,7 @@
 //! winner is a trace assertion, never an eligibility predicate.
 mod churn;
 mod controls;
+mod heal;
 mod immediate;
 mod retry;
 mod returning;
@@ -32,7 +33,7 @@ fn contract(c: &Cell) -> Case {
     } else if c.dead() {
         (2..=5).map(NodeId).collect()
     } else {
-        let excluded = if c.hidden() || c.nack_first() {
+        let excluded = if c.hidden() || c.nack_first() || c.delayed() {
             NodeId(2)
         } else {
             NodeId(0)
@@ -120,7 +121,7 @@ fn authority<'a>(w: &Window, c: &Cell, f: &'a Facts) -> (Value, Option<&'a Epoch
         let timely = e.ready.when <= w.case.acquire_by;
         let mut continuous = serving && !lost;
         let mut candidate = json!({"epoch":e,"timely":timely,"service":peers});
-        if c.race() || c.returning() {
+        if c.race() || c.returning() || c.healing() {
             let fresh = churn::fresh_quorum(w, f, e);
             let higher = f.reservations.iter().find(|(b, _)| *b > e.ballot);
             eligible &= fresh && !lost && higher.is_none();
@@ -344,7 +345,7 @@ pub(super) fn examine(t: &Tape, h: &Header) -> Result<Value> {
     let c = account::declaration(h)?;
     let mut case = contract(c);
     let mut r = json!({"version":"multi-paxos-time-progress/1","case":c,"case_sha256":c.digest,"source_sha256":t.sha256,
-        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control() || c.returning() || c.retry() {"supplement"}else{"matrix"},"verdict":"not_established"});
+        "line_numbers":"one-based","strict_replay":"separate","scope":if c.id==cases::QUEUE{"non_credit"}else if c.control() || c.returning() || c.retry() || c.healing() {"supplement"}else{"matrix"},"verdict":"not_established"});
     let Some(marker) = t.projection.interval else {
         for k in ["setup", "premises", "open_work", "trace"] {
             r[k] = json!({"status":"not_established"});
@@ -392,6 +393,9 @@ pub(super) fn examine(t: &Tape, h: &Header) -> Result<Value> {
         "host_boundary":w.boundary(end),"observation_complete":complete});
     if c.retry() {
         return retry::assess(w, c, r);
+    }
+    if c.healing() {
+        return heal::assess(w, c, r);
     }
     assess(w, c, r)
 }

@@ -145,6 +145,42 @@ fn replies_for_a_superseded_ballot_give_no_weight_to_the_next() {
 }
 
 #[test]
+fn a_promise_after_ready_cannot_reopen_adoption() {
+    // In P.heal the late reports either are empty or name the slot
+    // already proposed. Give the last voter an unseen slot instead.
+    let old = ballot(2, 0);
+    let active = ballot(3, 0);
+    for late in [old, active] {
+        let c = cases::cell("P.heal").unwrap().config();
+        let mut p = Boundary::new(c, &[saved(old)]);
+        assert_eq!(p.turn(0, Event::Start).1, arm(9));
+        let (out, _) = p.turn(9, Event::Wake);
+        assert_eq!(
+            out[0],
+            Desire::Save {
+                record: saved(active)
+            }
+        );
+        p.quiet(11, vote(3, active, 0, vec![]));
+        assert_eq!(p.turn(11, vote(4, active, 0, vec![])).1, arm(15));
+        let unseen = Report {
+            slot: Slot(0),
+            ballot: ballot(1, 1),
+            value: json!("hidden"),
+        };
+        p.quiet(12, vote(5, late, 0, vec![unseen]));
+        // Silence is not enough: the cursor and value must be intact.
+        let (out, _) = p.turn(13, propose("fresh"));
+        assert_eq!(
+            sends(&out),
+            [3, 4, 5].map(|n| (n, "accept".into(), Some(0)))
+        );
+        assert!(out.iter().all(|d| matches!(d, Desire::Send { message, .. }
+            if message["ballot"] == json!(active) && message["value"] == "fresh")));
+    }
+}
+
+#[test]
 fn chosen_counts_only_from_its_owner_and_only_at_a_learner() {
     let b = ballot(1, 2);
     let chosen = |from| {

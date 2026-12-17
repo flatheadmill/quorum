@@ -34,6 +34,12 @@ pub(crate) struct Cell {
     pub digest: String,
 }
 impl Cell {
+    pub fn healing(&self) -> bool {
+        self.family == "P.heal"
+    }
+    pub fn delayed(&self) -> bool {
+        self.id == "P.heal"
+    }
     pub fn retry(&self) -> bool {
         self.family == "P.retry"
     }
@@ -111,6 +117,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .chain([EXTRA])
         .chain(include_str!("return.jsonl").lines())
         .chain(include_str!("retry.jsonl").lines())
+        .chain(include_str!("heal.jsonl").lines())
         .map(|row| {
             let mut c: Cell = serde_json::from_str(row).expect("frozen cell");
             c.digest = tape::hash(row.as_bytes());
@@ -261,7 +268,27 @@ fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
         return Ok(0);
     }
     w.spawn_all()?;
-    if c.retry() {
+    if c.healing() {
+        w.crash(NodeId(2))?;
+        if c.delayed() {
+            // The hold is exclusive: advance 35 drains in admission order.
+            for (from, to) in [(0, 1), (1, 0), (5, 0)] {
+                w.partition(NodeId(from), NodeId(to), 35)?;
+            }
+            w.run(12)?;
+            w.client_message(old, json!({"type":"propose","value":"old"}))?;
+            w.run(21)?;
+            w.client_message(old, json!({"type":"propose","value":"interrupted"}))?;
+            w.run(35)?;
+        } else {
+            w.run(12)?;
+            w.client_message(old, json!({"type":"propose","value":"v"}))?;
+            w.run(20)?;
+            w.recover(NodeId(2))?;
+            w.run(40)?;
+            w.crash(old)?;
+        }
+    } else if c.retry() {
         lose_pair(w, 11)?;
     } else if c.returning() {
         // Each lost life finishes just the Save. Leave the next input

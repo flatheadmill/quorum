@@ -13,14 +13,20 @@ pub(super) fn measure(w: &Window) -> Result<Value> {
 // Proposer and learner lives still owe delivery and Wake service. Only
 // acceptors count toward the quorum availability premise.
 pub(super) fn measure_for(w: &Window, voters: &[NodeId]) -> Result<Value> {
-    measure_window(w, voters, Opening::Drain)
+    measure_window(w, voters, Opening::Drain, u64::MAX)
 }
 
 enum Opening {
     Drain,
     // The reader separately requires an empty opening. In particular,
     // traffic generated on the opening tick cannot be due that same tick.
-    Empty { membership_through: u64 },
+    Empty,
+}
+
+// As with the empty openings, separate the period of membership
+// from observation of deliveries owed at its end. Keep the old drain.
+pub(super) fn measure_with_tail(w: &Window, voters: &[NodeId]) -> Result<Value> {
+    measure_window(w, voters, Opening::Drain, w.case.horizon)
 }
 
 // A declared outage can start after the first horizon while its last
@@ -31,15 +37,16 @@ pub(super) fn measure_from_empty(
     voters: &[NodeId],
     membership_through: u64,
 ) -> Result<Value> {
-    measure_window(w, voters, Opening::Empty { membership_through })
+    measure_window(w, voters, Opening::Empty, membership_through)
 }
 
-fn measure_window(w: &Window, voters: &[NodeId], opening: Opening) -> Result<Value> {
+fn measure_window(
+    w: &Window,
+    voters: &[NodeId],
+    opening: Opening,
+    membership_through: u64,
+) -> Result<Value> {
     let c = w.case;
-    let membership_through = match opening {
-        Opening::Drain => u64::MAX,
-        Opening::Empty { membership_through } => membership_through,
-    };
     let mut failed = Vec::new();
     let mut witnesses = Vec::new();
     let mut registrations = BTreeMap::new();
@@ -101,7 +108,10 @@ fn measure_window(w: &Window, voters: &[NodeId], opening: Opening) -> Result<Val
         {
             failed.push(json!({"kind":"excess_pause","node":node,"line":at}));
         }
-        if r.what == "partition" {
+        // Charge the control at its own tick. The next advance, even
+        // in the tail, tells whether it took effect. Later controls can
+        // still delay a receipt owed for a Send through the horizon.
+        if r.what == "partition" && r.when <= c.horizon {
             let from = r.get::<NodeId>("from")?;
             let to = r.get::<NodeId>("to")?;
             if live(&from) && live(&to) {
@@ -179,7 +189,7 @@ fn measure_window(w: &Window, voters: &[NodeId], opening: Opening) -> Result<Val
         // A pre-boundary Send at s makes the empty opening impossible,
         // not the host late. Still check actual delivery and its bound.
         let admitted_at_open =
-            old && matches!(opening, Opening::Empty { .. }) && c.drain == 0 && e.send_tick == c.s;
+            old && matches!(opening, Opening::Empty) && c.drain == 0 && e.send_tick == c.s;
         let by = if old && !admitted_at_open {
             c.s + c.drain
         } else {

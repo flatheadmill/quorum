@@ -275,8 +275,11 @@ Read `quorum-progress/2` with one-based lines into the named source digest:
   serial drain. Before the marker, pending traffic into the set is due
   once by s+D. Later live-set Send results through the horizon require
   dispatch in 1..3, not just arrival. Unissued effects impose no delivery
-  obligation. A hold must still be in effect at an advance: a one-tick
-  hold between steps cannot withhold anything. Outside Send admission
+  obligation. Check holds introduced through the horizon inclusive. A
+  hold must still be effective at the next advance, even if that advance
+  is in the tail. A one-tick hold between steps cannot withhold anything.
+  A hold introduced only in the tail can still cause a late delivery,
+  but does not itself break the earlier link premise. Outside Send admission
   into the set breaks silence even if held past the tail. Check the
   observation tail through horizon+3, closed by a
   later advance or a clean horizon finalization. No outcome earns tail credit.

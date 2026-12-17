@@ -726,3 +726,200 @@ fn two_recoveries_do_not_buy_a_second_attempt() {
         assert_eq!(p["supplement"]["verified"], false);
     }
 }
+
+#[test]
+fn release_preserves_admission_order_and_only_the_new_votes_complete() {
+    let t = capture("P.heal");
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["verdict"], "supplement_verified");
+    let release = &r["setup"]["release"];
+    assert_eq!(release["ready"]["ready"]["when"], 34);
+    assert_eq!(release["in_admission_order"], true);
+    let replies = release["voter_5"].as_array().unwrap();
+    assert_eq!(replies.len(), 4);
+    for (r, (kind, request, tick)) in replies.iter().zip([
+        ("promise", 9, 10),
+        ("accepted", 12, 13),
+        ("nack", 21, 22),
+        ("promise", 32, 33),
+    ]) {
+        let proof = &r["proof"];
+        assert_eq!(proof["request"]["send"]["when"], request);
+        assert_eq!(proof["reply"]["send"]["when"], tick);
+        assert_eq!(proof["reply"]["message"]["type"], kind);
+        assert_eq!(proof["reply"]["delivered"]["when"], 35);
+        assert_eq!(r["empty_answer"], true);
+        assert_eq!(r["duties_unchanged"], true);
+    }
+    assert_eq!(replies[2]["proof"]["request"]["message"]["slot"], 1);
+    assert_eq!(replies[3]["proof"]["ballot"], json!([2, 0]));
+    assert_eq!(release["pending"].as_array().unwrap().len(), 3);
+    assert_eq!(r["interval"]["drain_by"], 36);
+    assert_eq!(r["interval"]["host_through"], 103);
+    assert_eq!(r["acquisition"]["kind"], "continuing");
+    assert_eq!(r["knowledge"]["conclusion"], "not_requested");
+    let open = &r["open_work"];
+    assert_eq!(open["historical"]["origin"]["value"], "interrupted");
+    assert_eq!(open["preempted"]["when"], 23);
+    assert_eq!(open["reissued"], json!([]));
+    assert_eq!(
+        open["current"]["learned"],
+        open["current"]["votes"]["4"]["dispatch"]
+    );
+    assert_eq!(open["current"]["learned"]["when"], 36);
+    assert_eq!(open["status"], "none");
+}
+
+#[test]
+fn the_held_accepted_cannot_overtake_the_earlier_promise() {
+    // Projection adversary: exchange only the two arrival envelopes.
+    let mut t = capture("P.heal");
+    let held: Vec<_> = t
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.when == 35 && r.what == "arrive" && r.fields["from"] == 5 && r.fields["to"] == 0
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(held.len(), 4);
+    let (left, right) = t.rows.split_at_mut(held[1]);
+    std::mem::swap(&mut left[held[0]].fields, &mut right[0].fields);
+    let error = Tape::read(&tape::encode(&t.rows)).err().unwrap();
+    assert!(
+        error.contains("frozen ready queue must drain in order"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missed_chosen_needs_a_new_campaign_not_just_a_restart() {
+    let t = capture("P.heal.learner");
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["verdict"], "supplement_verified");
+    let limit = &r["setup"]["absence"];
+    assert_eq!(limit["no_commit_at_2"], true);
+    assert_eq!(limit["no_new_campaign"], true);
+    assert_eq!(limit["through"], 40);
+    assert_eq!(limit["contacts"].as_array().unwrap().len(), 2);
+    assert_eq!(r["interval"]["drain_by"], 43);
+    assert_eq!(r["interval"]["host_through"], 174);
+    assert_eq!(r["acquisition"]["by"], 70);
+    assert_eq!(r["acquisition"]["ballot"], json!([1, 1]));
+    let k = &r["knowledge"];
+    assert_eq!(k["by"], 79);
+    for (i, (life, when)) in [(0, 15), (1, 65)].into_iter().enumerate() {
+        let at = &k["targets"][i]["commit"]["at"];
+        assert_eq!(at["node"], i + 1);
+        assert_eq!(at["life"], life);
+        assert_eq!(at["when"], when);
+    }
+    assert_eq!(r["open_work"]["status"], "none");
+}
+
+#[test]
+fn the_release_and_even_the_commits_do_not_seal_the_host_tail() {
+    for name in ["P.heal", "P.heal.learner"] {
+        let t = capture(name);
+        for n in [t.projection.interval.unwrap(), t.rows.len() - 1] {
+            let part = Tape::read(&tape::encode(&t.rows[..n])).unwrap();
+            let r = progress::examine(&part).unwrap();
+            assert_eq!(r["verdict"], "not_established");
+            assert_eq!(r["supplement"]["verified"], false);
+        }
+    }
+}
+
+// Off-script probes. Change one bench action, not the policy or the
+// declared link delays. Both require a complete, strictly replayable tape.
+fn extra_hold(name: &str, at: u64, duration: u64) -> quorum::Result<(Tape, usize)> {
+    use quorum::{NodeId, Simulator};
+
+    let native = capture(name);
+    let marker = native.projection.interval.unwrap();
+    let mut w = Simulator::timed(
+        scenarios::header(name)?,
+        Box::new(io::sink()),
+        scenarios::timed_factory,
+    )?;
+    w.spawn_all()?;
+    let (from, to, end) = match name {
+        "P.heal.learner" => {
+            w.crash(NodeId(2))?;
+            w.run(12)?;
+            w.client_message(NodeId(0), json!({"type":"propose","value":"v"}))?;
+            w.run(20)?;
+            w.recover(NodeId(2))?;
+            w.run(40)?;
+            w.crash(NodeId(0))?;
+            (5, 4, 174)
+        }
+        "P.cold.0001" => (0, 1, 131),
+        _ => unreachable!(),
+    };
+    w.open_interval(&native.rows[marker - 1].get::<String>("case_sha256")?)?;
+    w.run(at)?;
+    assert_eq!(w.rows(), &native.rows[..w.rows().len()]);
+    w.partition(NodeId(from), NodeId(to), duration)?;
+    let control = w.rows().len();
+    w.run(end)?;
+    w.finalize("horizon")?;
+    let t = Tape::read(&tape::encode(w.rows()))?;
+    let replay = replay::timed(&t, Mode::Strict, scenarios::timed_factory)?;
+    assert_eq!(replay.uncertified_answers, 0);
+    Ok((t, control))
+}
+
+#[test]
+fn link_control_is_charged_at_its_start_but_must_reach_an_advance() -> quorum::Result<()> {
+    // The silent voter edge has no delivery debt. A two-tick hold at
+    // 171 is effective at 172; a one-tick hold expires at that advance.
+    for (start, duration) in [(171, 2), (172, 2), (171, 1)] {
+        let (t, control) = extra_hold("P.heal.learner", start, duration)?;
+        let r = progress::examine(&t)?;
+        let host = &r["premises"];
+        assert_eq!(r["interval"]["outcomes_through"], 171);
+        assert_eq!(r["interval"]["host_through"], 174);
+        assert_eq!(host["through_line"], t.rows.len());
+        assert_eq!(r["setup"]["status"], "setup_not_reached");
+        assert_eq!(r["supplement"]["verified"], false);
+        if (start, duration) == (171, 2) {
+            assert_eq!(host["status"], "failed");
+            assert_eq!(
+                host["failures"],
+                json!([{"kind":"directed_link","from":5,"to":4,
+                "until":173,"line":control,"blocked_advance":control+1}])
+            );
+            assert_eq!(r["verdict"], "no_conclusion");
+        } else {
+            assert_eq!(
+                host["status"], "established",
+                "hold at {start} for {duration}"
+            );
+            assert_eq!(r["verdict"], "setup_not_reached");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_control_in_the_tail_still_owes_delivery_for_an_earlier_send() -> quorum::Result<()> {
+    // This three-tick network really has a Send in flight at 128.
+    // The hold at 129 defers its dispatch from 130 to 131.
+    let (t, _) = extra_hold("P.cold.0001", 129, 2)?;
+    let r = progress::examine(&t)?;
+    assert_eq!(r["interval"]["outcomes_through"], 128);
+    assert_eq!(r["premises"]["through_line"], t.rows.len());
+    let failures = r["premises"]["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["kind"], "delivery");
+    let d = &failures[0]["evidence"];
+    assert_eq!(d["from"], 0);
+    assert_eq!(d["to"], 1);
+    assert_eq!(t.rows[d["send"].as_u64().unwrap() as usize - 1].when, 127);
+    assert_eq!(d["by"], 130);
+    assert_eq!(d["received_at"], 131);
+    assert_eq!(r["verdict"], "no_conclusion");
+    Ok(())
+}

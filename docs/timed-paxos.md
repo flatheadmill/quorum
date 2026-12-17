@@ -94,6 +94,59 @@ P.nack-first checks the simultaneous launch, the two Prepare dispatches
 at voter 3, the Nack tied to the second request, and a single replacement
 at tick 22. The announcement at 23 cannot purchase another grace period.
 
+**Healing and missed learning.** Two supplements use proposers and
+learners 0, 1, 2 and acceptors 3, 4, 5. In both, 2 crashes after Start.
+Both use unit delivery. Neither earns matrix credit.
+
+In `P.heal`, hold 0→1, 1→0 and 5→0 through advance 34. Give 0
+`old` at 12 and `interrupted` at 21. The first value is chosen. The
+second gets slot 1, but the Nack from 3 at 23 displaces its owner.
+The new (2,0) campaign reaches Ready at 34 with 3 and 4. Its slot 0
+comes from a reported (1,1) acceptance, not a new client.
+
+Read `setup.release.batch` in admission order. Advance 35 releases
+the entire batch. Four answers from 5 to 0 are interleaved with other
+traffic. The first three answer the (1,0) Prepare and two Accepts.
+The Nack carries no slot. Follow its request to the interrupted
+allocation and its backing to the promise at 21, not the latest disk.
+The fourth is a (2,0) Promise after Ready. None reopens adoption.
+
+The tape shows four empty answers, not a view of private state. The
+account derives the same grace and outstanding duties at each. A stale
+Accepted counted just by value could still finish at 36. Check the
+input: 4 completes the new certificate after 3, not 3 after 5.
+The old allocation stays in `open_work.historical`; no requeue.
+
+The marker follows advance 35, after 1 has stepped down. Three fresh
+Accepted messages are still in flight, due by 36. Check continuing
+service by 0 through 100 and observe host debts through 103. No claim
+of progress across the partition and no new learner knowledge requested.
+
+In `P.heal.learner` there is no partition. Client v arrives at 12.
+Chosen to 2 drops at 15. Recovery at 20 and regular heartbeats do not
+teach 2 the value. Check `setup.absence` through 40 before requiring
+progress. Crash 0 at 40, then open the interval with 1–5 live. Check
+the old drain by 43 and directed links through 171. Require 1 to serve
+by 70, both learners to know v by 79 and service through 171. Observe
+debts through 174. A hold starting at 171 must still be checked at
+advance 172. An extra hold starting at 172 fails the script, not the
+link premise. Learner 1 keeps its original Commit in the same life.
+Learner 2 needs Chosen under the successor's adoption in its new life.
+If 2 already committed by 40, report that early Commit as a failed
+absence check, not as a missed deadline for the later campaign.
+
+In both histories the account supplies proposal turns, durable supports,
+votes and Commit ancestry. The reader checks the fulfilled sends on the
+tape through the observation tail: one Accept to each voter at issue,
+one Chosen to each learner at completion, in role order. No retry is
+due. Even a proposer that already knows the value must finish the new
+proposal and broadcast once. If the account accepts a different batch,
+`trace.batch_error` identifies the first mismatch.
+
+The histories cannot show what the proposer would do with a late
+Promise reporting a slot unseen at Ready. A separate literal supplies
+that report and checks both the empty answer and the next allocation.
+
 **Retries across two outages.** P.retry uses unit delivery. Node 0 is
 the only proposer. Nodes 0, 1 and 2 learn; 3, 4 and 5 vote. Crash 4 and 5
 after Start and again after the client at 20. Recover both at 11 and 22.
