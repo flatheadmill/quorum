@@ -99,7 +99,8 @@ struct Pending {
 }
 
 enum Phase {
-    Dormant, // before Start, nonproposer or exhausted
+    Dormant,   // before Start or not a proposer
+    Exhausted, // still queues clients, but has no successor
     Idle(LocalTime),
     Campaign {
         ballot: Ballot,
@@ -124,7 +125,7 @@ impl Phase {
     }
     fn duties(&self) -> [Option<LocalTime>; 2] {
         match self {
-            Self::Dormant => [None, None],
+            Self::Dormant | Self::Exhausted => [None, None],
             Self::Idle(t) | Self::Campaign { retry: t, .. } => [Some(*t), None],
             Self::Ready {
                 heartbeat, retry, ..
@@ -249,7 +250,7 @@ impl Paxos {
         match &mut self.phase {
             Phase::Idle(t) if *t <= now => {
                 let Some(ballot) = self.successor() else {
-                    self.phase = Phase::Dormant;
+                    self.phase = Phase::Exhausted;
                     return;
                 };
                 self.issued = Some(ballot.0);

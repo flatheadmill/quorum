@@ -923,3 +923,141 @@ fn link_control_in_the_tail_still_owes_delivery_for_an_earlier_send() -> quorum:
     assert_eq!(r["verdict"], "no_conclusion");
     Ok(())
 }
+
+fn exhaustion_clients(next_life_at: Option<u64>) -> quorum::Result<Tape> {
+    use quorum::{NodeId, Simulator};
+
+    // Negative control only. Fork at the empty Wake, not the declaration.
+    let name = "P.exhaustion";
+    let native = capture(name);
+    let marker = native.projection.interval.unwrap();
+    let mut w = Simulator::timed(
+        scenarios::header(name)?,
+        Box::new(io::sink()),
+        scenarios::timed_factory,
+    )?;
+    w.spawn_all()?;
+    w.crash(NodeId(0))?;
+    w.partition(NodeId(2), NodeId(0), 25)?;
+    w.run(24)?;
+    w.crash(NodeId(2))?;
+    w.recover(NodeId(0))?;
+    w.run(25)?;
+    w.open_interval(&native.rows[marker - 1].get::<String>("case_sha256")?)?;
+    w.run(34)?;
+    assert_eq!(w.rows(), &native.rows[..w.rows().len()]);
+    let client = json!({"type":"propose","value":"same"});
+    w.run(35)?;
+    w.client_message(NodeId(0), &client)?;
+    if let Some(at) = next_life_at {
+        w.run(40)?;
+        w.crash(NodeId(0))?;
+        w.run(41)?;
+        w.recover(NodeId(0))?;
+        w.run(at)?;
+    } else {
+        w.run(36)?;
+    }
+    w.client_message(NodeId(0), &client)?;
+    w.run(60)?;
+    assert!(w.recover(NodeId(2)).is_err());
+    w.run(63)?;
+    w.finalize("horizon")?;
+    let t = Tape::read(&tape::encode(w.rows()))?;
+    let replay = replay::timed(&t, Mode::Strict, scenarios::timed_factory)?;
+    assert_eq!(replay.uncertified_answers, 0);
+    Ok(t)
+}
+
+#[test]
+fn off_script_clients_after_exhaustion_are_unallocated_not_faults() -> quorum::Result<()> {
+    let t = exhaustion_clients(None)?;
+    let account = timed_paxos_account::examine(&t)?;
+    let f = &account["facts"];
+    assert_eq!(f["fault"], json!(null));
+    assert_eq!(f["proposals"], json!([]));
+    let clients = f["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 2);
+    assert_eq!(f["exhausted_queues"], f["clients"]);
+    assert_ne!(clients[0]["client"]["input"], clients[1]["client"]["input"]);
+    for (o, at) in clients.iter().zip([35, 36]) {
+        let s = &o["client"];
+        assert_eq!(o["value"], "same");
+        assert_eq!((s["node"].as_u64(), s["life"].as_u64()), (Some(0), Some(1)));
+        assert_eq!(s["when"], at);
+        let close = &t.rows[s["line"].as_u64().unwrap() as usize];
+        assert_eq!(close.what, "close");
+        assert_eq!(close.fields["count"], 0);
+    }
+    let r = progress::examine(&t)?;
+    assert_eq!(r["trace"]["duties"], true);
+    assert_eq!(r["open_work"]["status"], "pending");
+    assert_eq!(r["open_work"]["pending"], f["clients"]);
+    assert_eq!(r["verdict"], "setup_not_reached");
+    assert_eq!(r["supplement"]["verified"], false);
+    Ok(())
+}
+
+#[test]
+fn exhaustion_in_a_new_life_neither_inherits_nor_hides_the_old_client() -> quorum::Result<()> {
+    // Either side of the replacement's Wake at 50.
+    for at in [45, 55] {
+        let t = exhaustion_clients(Some(at))?;
+        let account = timed_paxos_account::examine(&t)?;
+        let f = &account["facts"];
+        assert_eq!(f["fault"], json!(null));
+        let clients = f["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0]["client"]["life"], 1);
+        assert_eq!(clients[1]["client"]["life"], 2);
+        assert_eq!(f["exhausted_queues"], json!([clients[1]]));
+        let r = progress::examine(&t)?;
+        let work = &r["open_work"];
+        assert_eq!(work["status"], "not_established");
+        assert_eq!(work["pending"], json!([clients[1]]));
+        assert_eq!(work["outside_exhausted_queues"], json!([clients[0]]));
+        assert_eq!(r["supplement"]["verified"], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_maximum_can_exhaust_a_role_without_missing_a_time_bound() {
+    let t = capture("P.exhaustion");
+    let replay = replay::timed(&t, Mode::Strict, scenarios::timed_factory).unwrap();
+    assert_eq!(replay.uncertified_answers, 0);
+    let r = progress::examine(&t).unwrap();
+    assert_eq!(r["verdict"], "supplement_verified");
+    assert_eq!(r["scope"], "supplement");
+    assert_eq!(r["interval"]["host_through"], 63);
+    assert_eq!(r["premises"]["status"], "established");
+    assert_eq!(r["premises"]["deliveries"], json!([]));
+    let a = &r["acquisition"];
+    assert_eq!(a["inferred_role"], "exhausted");
+    assert_eq!(a["due"], 34);
+    assert_eq!(a["watermark"], json!([u64::MAX, 2]));
+    assert_eq!(a["effects"], json!([]));
+    assert!(a.get("by").is_none());
+    assert_eq!(r["knowledge"]["conclusion"], "not_requested");
+    assert_eq!(r["open_work"]["status"], "none");
+    let campaign = &r["trace"]["campaign"];
+    assert_eq!(campaign["epoch"]["ready"]["when"], 22);
+    assert_eq!(
+        campaign["voter_one_saves"],
+        json!([campaign["epoch"]["quorum"][0]["backing"]["line"]])
+    );
+    assert_eq!(campaign["promise"]["send"]["life"], 1);
+    assert_eq!(campaign["acceptor_response"], true);
+    let recovery = &r["trace"]["reconstruction"];
+    assert_eq!(recovery["own_maximum"], true);
+    assert_eq!(recovery["result"]["save_count"], 2);
+    assert_eq!(recovery["failed"], true);
+    assert_eq!(recovery["starts"].as_array().unwrap().len(), 1);
+    for cut in [&a["empty_close"], &recovery["attempt"]] {
+        let prefix = Tape::read(&tape::encode(&t.rows[..cut.as_u64().unwrap() as usize])).unwrap();
+        assert_eq!(
+            progress::examine(&prefix).unwrap()["verdict"],
+            "not_established"
+        );
+    }
+}

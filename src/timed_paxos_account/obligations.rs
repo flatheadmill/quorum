@@ -57,7 +57,7 @@ pub(super) fn derive(
             let Propose { value } = r.get("message")? else {
                 return Err("not a Propose".into());
             };
-            if x.l.idle.is_none() && x.l.campaign.is_none() {
+            if x.l.idle.is_none() && x.l.campaign.is_none() && !x.l.exhausted {
                 return Err("unsupported client role".into());
             }
             let occurrence = Occurrence { client: s, value };
@@ -146,6 +146,7 @@ impl Audit<'_> {
                 round = round.max(floor.0);
                 if Ballot(round, self.s.node) <= floor {
                     let Some(next) = round.checked_add(1) else {
+                        self.l.exhausted = true;
                         return Ok(());
                     };
                     round = next;

@@ -94,6 +94,46 @@ P.nack-first checks the simultaneous launch, the two Prepare dispatches
 at voter 3, the Nack tied to the second request, and a single replacement
 at tick 22. The announcement at 23 cannot purchase another grace period.
 
+**The last owned ballot.** In `P.exhaustion`, all three members vote
+and learn. Only 0 and 2 propose, starting at round `u64::MAX`. Crash 0
+after Start and hold 2→0 until advance 25. Rank 1 stays rank 1: 2 wakes
+at 20, reserves (MAX,2) and reaches Ready at 22 on votes from 1 and
+itself. Crash 2 at 24, then recover 0. The opening follows advance 25.
+No traffic to live 0 and 1 needs a drain.
+
+Read `trace.campaign` for the three delayed inputs to 0 in its new life:
+announcement, Prepare, heartbeat. The announcement replaces the initial
+arm of 33 with 34. The Prepare still requires a durable promise and
+reply. The heartbeat leaves the deadline at 34. The reply to the dead
+owner drops at 26.
+
+`acquisition` checks a role transition, not a deadline for new authority.
+The maximum ballot that **0 received** outranks (MAX,0). At 34 require
+a serviced Wake and an empty answer, not mere silence. No reservation,
+Prepare or new registration follows. After advance 60, attempt recovery
+of 2. Check `trace.reconstruction` for its own fulfilled maximum
+reservation, failed construction and no new Start. Observe through 63.
+
+`acquisition.inferred_role` is an inference from local evidence and the
+serviced Wake. The tape cannot distinguish private arithmetic that gives
+the same answer. No message reaches 0 after 34. Separate transition tests
+continue its recorded life with a same-ballot Accept and Chosen, check
+that later contact cannot revive the proposer, and distinguish an own
+reservation from a remote promise. Above (MAX,0), node 2 can still
+reserve (MAX,2) without incrementing the round. With a lower starting
+floor, node 0 above (MAX−1,2) must carry once into (MAX,0).
+
+Exhausted is not Dormant. A started proposer still queues each Client
+occurrence, but cannot allocate, campaign or rearm. There is no later
+legal ballot to expose the queue, and a crash discards it. An empty
+answer cannot distinguish retention from silent discard. The account
+infers the live FIFO from the inputs. An off-script check sends two equal
+Clients after the Wake and reports both as pending, without supplement
+credit. If a replacement takes an equal Client, only its own occurrence
+can be in its FIFO. The report lists earlier inputs outside the live
+queues separately and leaves overall work not established. The declared
+history has no Clients.
+
 **Healing and missed learning.** Two supplements use proposers and
 learners 0, 1, 2 and acceptors 3, 4, 5. In both, 2 crashes after Start.
 Both use unit delivery. Neither earns matrix credit.

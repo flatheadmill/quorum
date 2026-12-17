@@ -1,4 +1,5 @@
 //! Synthetic boundary inputs only. These are not protocol histories.
+mod exhaustion;
 mod testimony;
 use super::{
     cases,

@@ -34,6 +34,9 @@ pub(crate) struct Cell {
     pub digest: String,
 }
 impl Cell {
+    pub fn exhaustion(&self) -> bool {
+        self.id == "P.exhaustion"
+    }
     pub fn healing(&self) -> bool {
         self.family == "P.heal"
     }
@@ -83,15 +86,24 @@ impl Cell {
         self.family == "P.churn" || self.immediate()
     }
     fn colocated(&self) -> bool {
-        self.cold() || self.failover() || self.orphan() || self.race() || self.returning()
+        self.cold()
+            || self.failover()
+            || self.orphan()
+            || self.race()
+            || self.returning()
+            || self.exhaustion()
     }
     pub fn config(&self) -> Config {
         Config {
             case: self.id.clone(),
             immediate: self.immediate(),
-            initial_round: 1,
+            initial_round: if self.exhaustion() { u64::MAX } else { 1 },
             from_slot: Slot(0),
-            proposers: (0..if self.retry() { 1 } else { 3 }).map(NodeId).collect(),
+            proposers: if self.exhaustion() {
+                vec![NodeId(0), NodeId(2)]
+            } else {
+                (0..if self.retry() { 1 } else { 3 }).map(NodeId).collect()
+            },
             learners: (0..if self.hidden() { 2 } else { 3 }).map(NodeId).collect(),
             acceptors: if self.colocated() {
                 (0..3).map(NodeId).collect()
@@ -118,6 +130,7 @@ static CELLS: LazyLock<Vec<Cell>> = LazyLock::new(|| {
         .chain(include_str!("return.jsonl").lines())
         .chain(include_str!("retry.jsonl").lines())
         .chain(include_str!("heal.jsonl").lines())
+        .chain(include_str!("exhaustion.jsonl").lines())
         .map(|row| {
             let mut c: Cell = serde_json::from_str(row).expect("frozen cell");
             c.digest = tape::hash(row.as_bytes());
@@ -268,7 +281,14 @@ fn opening(w: &mut Simulator, c: &Cell) -> Result<u64> {
         return Ok(0);
     }
     w.spawn_all()?;
-    if c.healing() {
+    if c.exhaustion() {
+        w.crash(old)?;
+        w.partition(NodeId(2), old, 25)?;
+        w.run(24)?;
+        w.crash(NodeId(2))?;
+        w.recover(old)?;
+        w.run(25)?;
+    } else if c.healing() {
         w.crash(NodeId(2))?;
         if c.delayed() {
             // The hold is exclusive: advance 35 drains in admission order.
@@ -379,6 +399,20 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
     if name == QUEUE {
         for v in c.script["clients"].as_array().unwrap() {
             w.client_message(NodeId(1), json!({"type":"propose","value":v}))?;
+        }
+    }
+    if c.exhaustion() {
+        w.run(c.horizon)?;
+        // A recorded construction failure is the expected observation.
+        // Leave a wrong success (and its Start) to the reader too.
+        let next = w.rows().len();
+        if let Err(reason) = w.recover(NodeId(2))
+            && !w
+                .rows()
+                .get(next)
+                .is_some_and(|r| r.what == "recover" && r.fields["outcome"] == "failed")
+        {
+            return Err(reason);
         }
     }
     w.run(origin + c.horizon + c.tail)?;

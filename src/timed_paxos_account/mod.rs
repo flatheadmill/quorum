@@ -103,6 +103,10 @@ pub(crate) struct Facts {
     pub promises: Vec<(Ballot, Site)>,
     pub packets: BTreeMap<MessageId, Packet>,
     pub clients: Vec<Occurrence>,
+    // Inferred from the serviced opportunity and dispatches, not a
+    // snapshot of the node. A crash discards the life and its FIFO.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exhausted_queues: Vec<Occurrence>,
     pub proposals: Vec<Proposal>,
     pub epochs: Vec<Epoch>,
     pub knowledge: Vec<Knowledge>,
@@ -150,6 +154,7 @@ struct Life {
     seen: Option<Ballot>,
     grace: Option<Ballot>,
     idle: Option<u64>,
+    exhausted: bool,
     p1: Option<u64>,
     p2: Option<u64>,
     heartbeat: Option<u64>,
@@ -360,6 +365,9 @@ pub(crate) fn read(rows: &[Event], c: &Config) -> Facts {
                 Some(json!({"line":r.seq+1,"when":r.when,"reason":reason,"through_line":r.seq}));
             break;
         }
+    }
+    for l in fold.lives.into_values().filter(|l| l.exhausted) {
+        fold.facts.exhausted_queues.extend(l.queue);
     }
     fold.facts
 }
