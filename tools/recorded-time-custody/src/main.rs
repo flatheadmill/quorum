@@ -20,6 +20,8 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 macro_rules! require {
     ($test:expr,$($reason:tt)*) => { if !$test {return Err(format!($($reason)*).into())} };
 }
+#[cfg(test)]
+mod compatibility;
 mod controls;
 mod history;
 mod inventory;

@@ -7,6 +7,29 @@ A nonzero exit, missing seal, missing result, `blocked`, `seat-only` or
 `review-only` is **not** a candidate reproduction. Even `reproduced` is not
 acceptance: the primary still judges the findings, independence and scope.
 
+## No-crash comparison boundary
+
+The Rust port is exercised by tool tests only in this slice. The running
+driver still calls its original helpers. The comparison takes a sealed
+schema-1 reference, a schema-2 capture and an independently established
+build identity. It is not a general tape validator.
+
+Compare headers by field, not key order. After checking and removing only
+the authorized additions, write the capture body as compact JSONL in the
+input's object order, including nested payloads. Compare those bytes with
+the **untouched** reference body. Spaces and equivalent string escapes on
+the capture side may differ. Hash each complete input as received.
+
+Both inputs must be UTF-8 JSONL without a byte-order mark, within the
+locked reader's nesting limit. Each row ends with LF or CRLF; a bare CR
+does not join lines. Reject duplicate keys at every depth, even in removed
+fields. Integer `-0` denotes zero. `0.0`, `-0.0`, `0e0` and `false` are
+not integer identities. Respect the native ranges: node IDs are i32;
+input and desire IDs, ticks and ballot rounds are u64. An integer token
+outside i64/u64 must not silently round to a float. Non-JSON numbers such
+as NaN are not supported. These limits take precedence over permissive
+parsing by the historical helper.
+
 ## Invocation
 
 The primary pins the SHA-256 of `driver.sha256` separately from the
