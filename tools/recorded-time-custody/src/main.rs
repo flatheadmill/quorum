@@ -25,6 +25,8 @@ mod compatibility;
 mod controls;
 mod history;
 mod inventory;
+#[cfg(test)]
+mod legacy_reports;
 mod native;
 mod probes;
 mod seal;
