@@ -230,12 +230,17 @@ pub fn plan(g: &mut Gate) -> R<Claims> {
     }
     history::plan(g)?;
     controls::plan(g)?;
-    if !g.review {
+    probe_obligations(g)?;
+    Ok(claims)
+}
+
+pub(super) fn probe_obligations(g: &mut Gate) -> R<()> {
+    if g.invocation == Run::BothProbes {
         for name in ["bench", "audit"] {
             g.expect(format!("probe/{name}"), "independent".into())?;
         }
     }
-    Ok(claims)
+    Ok(())
 }
 
 pub(super) fn test_names(log: &str) -> R<BTreeSet<String>> {

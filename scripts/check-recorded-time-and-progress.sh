@@ -17,10 +17,18 @@ canon() { (cd -P -- "$1" && pwd -P); }
 
 shift
 mode=final
+seen=
 driver= rev= inputs= probes= out= bench= audit= br= ar= plan= seat= pin=
 while [ "$#" -gt 0 ]; do
+    case " $seen " in *" $1 "*) fail "duplicate argument: $1";; esac
+    seen="$seen $1"
+    case "$1" in
+        --review|--no-probes) :;;
+        *) case "${2-}" in ''|--*) fail "missing value: $1";; esac;;
+    esac
     case "$1" in
         --review) [ "$mode" = final ] || fail "conflicting mode"; mode=review; shift; continue;;
+        --no-probes) [ "$mode" = final ] || fail "conflicting mode"; mode=no-probes; shift; continue;;
         --seat) [ "$mode" = final ] || fail "conflicting mode"; mode=seat; seat=$2;;
         --driver-sha256) driver=$2;;
         --candidate) rev=$2;;
@@ -49,6 +57,9 @@ case "$mode" in
         [ -n "$plan" ] && [ -z "$inputs$probes$bench$br$audit$ar" ] || fail "one isolated --plan required"
         case "$seat" in bench|audit) :;; *) fail "unknown seat";; esac
         digest "$pin"; inputs=$plan; set -- "$seat" "$plan" "$pin";;
+    no-probes)
+        [ -n "$inputs" ] && [ -z "$plan$pin$probes$bench$br$audit$ar" ] || fail "--no-probes needs --inputs and forbids probe evidence"
+        mode=final; set -- --no-probes;;
     final)
         [ -n "$inputs" ] && [ -n "$probes" ] && [ -z "$plan$pin" ] || fail "need --inputs and --probes"
         for d in "$bench" "$br" "$audit" "$ar"; do digest "$d"; done

@@ -12,7 +12,7 @@ fn gate(label: &str) -> Gate {
         bundles: BTreeMap::new(),
         work: d.clone(),
         out: d.clone(),
-        review: true,
+        invocation: Run::Review,
         identity: json!({"subject":"test"}),
         tree: "tree".into(),
         revision: BASE.into(),
@@ -246,5 +246,38 @@ fn good_probe_header_is_not_a_valid_tape() -> R<()> {
     assert!(probes::observation(&header, &id).is_err());
     header.extend(b"{}\n");
     assert!(probes::observation(&header, &id).is_err());
+    Ok(())
+}
+
+#[test]
+fn committed_reproduction_requires_an_explicit_choice() -> R<()> {
+    let flag = String::from("--no-probes");
+    let mut g = gate("no-probes");
+    g.invocation = Run::parse("final", std::slice::from_ref(&flag))?;
+    assert_eq!(g.invocation, Run::NoProbes);
+    assert_eq!(g.invocation.probes(), "none");
+    inventory::probe_obligations(&mut g)?;
+    assert!(g.todo.is_empty());
+    assert!(Run::parse("review", std::slice::from_ref(&flag)).is_err());
+    assert!(Run::parse("final", &[flag.clone(), LOCK.into()]).is_err());
+    let mut args = vec![String::from("/experiments")];
+    for _ in 0..4 {
+        args.push(LOCK.into());
+    }
+    for n in 0..args.len() {
+        assert!(Run::parse("final", &args[..n]).is_err());
+    }
+    for i in 0..args.len() {
+        let mut mixed = args.clone();
+        mixed[i] = flag.clone();
+        assert!(Run::parse("final", &mixed).is_err());
+    }
+    g.invocation = Run::parse("final", &args)?;
+    assert_eq!(g.invocation.probes(), "bench+audit");
+    inventory::probe_obligations(&mut g)?;
+    assert_eq!(
+        g.todo.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["probe/audit", "probe/bench"]
+    );
     Ok(())
 }

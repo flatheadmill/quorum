@@ -37,7 +37,28 @@ scripts/check-recorded-time-and-progress.sh --review --driver-sha256 "$DRIVER" \
 ```
 
 After review, commit and separate pinning of a candidate containing this
-driver and no unrelated changes since that base, the full invocation is:
+driver and no unrelated changes since that base, use the committed path.
+For Recorded Time and Progress, reproduce the original obligations,
+including how the readers treat retained challenge tapes, **without a
+new external experiment**:
+
+```sh
+scripts/check-recorded-time-and-progress.sh --candidate "$CANDIDATE" --driver-sha256 "$DRIVER" \
+  --inputs "$STACKS" --no-probes --out "$NEW_OUTPUT"
+```
+
+This checks the clean candidate and its exact delta from the base. It is
+not an overlay review. On success `result.json` says `state: reproduced`,
+`probes: none` and `acceptance: not assessed`. The driver checks the
+retained inputs at the layers described below. It rebuilds the four
+single-edit bridge controls but does not repeat whole challenge campaigns
+or establish their independence. The closing evidence bundle documents
+the original challenges separately. No fresh-context challenge is implied.
+
+Separately, to reproduce **both** independent experiments if commissioned,
+omit `--no-probes` and supply the complete sealed pair (`probes: bench+audit`).
+There is no implicit no-probe default or fallback. Mixed or partial
+arguments fail. The optional path is not exercised by the closing run:
 
 ```sh
 scripts/check-recorded-time-and-progress.sh --candidate "$CANDIDATE" --driver-sha256 "$DRIVER" \

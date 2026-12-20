@@ -89,6 +89,39 @@ fn tools() -> R<V> {
     }
     Ok(json!(tools))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    Review,
+    Seat,
+    NoProbes,
+    BothProbes,
+}
+
+impl Run {
+    fn parse(mode: &str, args: &[String]) -> R<Self> {
+        match (mode, args) {
+            ("review", []) => Ok(Self::Review),
+            ("seat", [_, _, _]) => Ok(Self::Seat),
+            ("final", [flag]) if flag == "--no-probes" => Ok(Self::NoProbes),
+            ("final", [root, bp, br, ap, ar])
+                if Path::new(root).is_absolute()
+                    && [bp, br, ap, ar].iter().all(|pin| seal::hash_text(pin)) =>
+            {
+                Ok(Self::BothProbes)
+            }
+            _ => Err("bad mode or pins".into()),
+        }
+    }
+
+    fn probes(self) -> &'static str {
+        match self {
+            Self::Review | Self::NoProbes => "none",
+            Self::Seat => "seat-only",
+            Self::BothProbes => "bench+audit",
+        }
+    }
+}
+
 struct Gate {
     root: PathBuf,
     inputs: PathBuf,
@@ -99,7 +132,7 @@ struct Gate {
     tree: String,
     revision: String,
     todo: BTreeMap<String, String>,
-    review: bool,
+    invocation: Run,
     q: PathBuf,
 }
 impl Gate {
@@ -170,7 +203,10 @@ impl Gate {
             git(root, &["rev-parse", "--abbrev-ref", "HEAD"])? == "HEAD",
             "not detached"
         );
-        require!(!self.review || self.revision == BASE, "review base changed");
+        require!(
+            self.invocation != Run::Review || self.revision == BASE,
+            "review base changed"
+        );
         require!(
             file_hash(&root.join("Cargo.lock"))? == LOCK
                 && env::var("RUSTUP_TOOLCHAIN")? == TOOLCHAIN,
@@ -196,7 +232,7 @@ impl Gate {
         let dirty = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
         require!(
             dirty.is_empty()
-                || (self.review
+                || (self.invocation == Run::Review
                     && dirty
                         .lines()
                         .all(|l| l.starts_with("?? tools/recorded-time-custody/")
@@ -238,21 +274,17 @@ impl Gate {
             json!({"implementation":imp,"tree":self.tree,"files":hashes,"driver_sha256":pin,"tools":tools()?,
             "quorum":file_hash(&self.q)?,"runner":file_hash(&env::current_exe()?)?,
             "toolchain":output(Command::new("rustc").arg("-vV"))?,"cargo":output(Command::new("cargo").arg("-V"))?,
-            "profile":"release","review_only":self.review}),
+            "profile":"release","review_only":self.invocation == Run::Review}),
         )
     }
-    fn run(&mut self, mode: &str, args: &[String]) -> R<()> {
+    fn run(&mut self, args: &[String]) -> R<()> {
         let id = self.check_subject()?;
         save(&self.out.join("subject.json"), &id)?;
-        if mode == "seat" {
+        if self.invocation == Run::Seat {
             probes::first(self, args)?;
             require!(self.check_subject()? == id, "changed subject");
             return Ok(());
         }
-        require!(
-            (mode == "review" && args.is_empty()) || (mode == "final" && args.len() == 5),
-            "bad mode or pins"
-        );
         seal::sources(self)?;
         let claims = inventory::plan(self)?;
         save(&self.out.join("inventory.json"), &json!(self.todo))?;
@@ -262,7 +294,7 @@ impl Gate {
         controls::run(self)?;
         native::run(self, &claims)?;
         history::paired(self)?;
-        if !self.review {
+        if self.invocation == Run::BothProbes {
             probes::run(self, args)?;
         }
         self.complete()?;
@@ -304,24 +336,25 @@ fn main() -> R<()> {
         work,
         out,
         identity: json!(tape::Implementation::current()),
-        review: a[4] == "review",
+        invocation: Run::parse(&a[4], &a[5..])?,
         todo: BTreeMap::new(),
     };
-    let r = g.run(&a[4], &a[5..]);
+    let r = g.run(&a[5..]);
     save(&g.out.join("not-run-or-blocked.json"), &json!(g.todo))?;
     let state = match &r {
-        Ok(()) if a[4] == "seat" => "seat-only",
-        Ok(()) if g.review => "review-only",
+        Ok(()) if g.invocation == Run::Seat => "seat-only",
+        Ok(()) if g.invocation == Run::Review => "review-only",
         Ok(()) => "reproduced",
         Err(_) => "blocked",
     };
     save(
         &g.out.join("result.json"),
-        &json!({"state":state,"acceptance":"not assessed","revision":g.revision,"error":r.as_ref().err().map(|e|e.to_string())}),
+        &json!({"state":state,"probes":g.invocation.probes(),"acceptance":"not assessed","revision":g.revision,"error":r.as_ref().err().map(|e|e.to_string())}),
     )?;
     seal::seal(&g.out)?;
     eprintln!(
-        "{state}: {}  SHA256SUMS",
+        "{state} (probes: {}): {}  SHA256SUMS",
+        g.invocation.probes(),
         file_hash(&g.out.join("SHA256SUMS"))?
     );
     r
