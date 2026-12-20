@@ -15,8 +15,7 @@ pub fn plan(g: &mut Gate) -> R<()> {
     let preserved = g.bundle("L");
     require!(
         fs::read(preserved.join("legacy.json"))? == fs::read(g.bundle("R").join("legacy.json"))?
-            && file_hash(&preserved.join("c24/manifest.json"))?
-                == "be78fa16a343329b7dd3adaf22f0e843980b652c946c35f6ac29565436bb730b"
+            && file_hash(&preserved.join("c24/manifest.json"))? == replacement::C24
             && file_hash(&preserved.join("c24/SHA256SUMS"))?
                 == "267e622ee5eacf31e92bafefa71208c3c649a8e690a5f259f7f813874c0fae4d",
         "L does not match the original historical pins"
@@ -57,6 +56,7 @@ pub fn plan(g: &mut Gate) -> R<()> {
         files.len() == 4392 && read(&root.join("manifest.json"))? == expected,
         "c24 closure"
     );
+    replacement::check_inventory(&expected)?;
     let slots = expected["tapes"].as_array().ok_or("no slots")?;
     let mut digests = BTreeSet::new();
     for c in slots {
@@ -163,7 +163,7 @@ pub fn legacy(g: &mut Gate) -> R<()> {
     for c in m["tapes"].as_array().unwrap() {
         slot(g, c, &m["implementation"]).map_err(|e| format!("{}: {e}", c["path"]))?;
     }
-    compatibility(g, &m["implementation"])?;
+    compatibility(g, &m["implementation"], debug, &hash)?;
     require!(file_hash(debug)? == hash, "oracle binary changed");
     Ok(())
 }
@@ -268,26 +268,14 @@ fn slot(g: &mut Gate, c: &V, imp: &V) -> R<()> {
     g.finish(&key, h, json!({"tape":t.sha256,"honest_replay":grade}))
 }
 
-fn compatibility(g: &mut Gate, old: &V) -> R<()> {
+fn compatibility(g: &mut Gate, old: &V, debug: &Path, hash: &str) -> R<()> {
     let oracle = g.bundle("oracle").to_path_buf();
-    // Both scripts are checked by helpers.sha256. Their fixed debug binary
-    // and fixed output directory live only in this disposable checkout.
-    let log = output(
-        Command::new("python3")
-            .args(["-E", "-s", "-B", "scripts/replacement_legacy_reports.py"])
-            .arg(&oracle),
+    let base = g.work.join("legacy-reports");
+    let comparison = legacy_reports::regenerate(&oracle, &base, debug, hash)?;
+    fs::write(
+        g.out.join("oracle.log"),
+        legacy_reports::summary(&comparison)?,
     )?;
-    fs::write(g.out.join("oracle.log"), log)?;
-    let base = Path::new("target/replacement-evidence/legacy");
-    let comparison = read(&base.join("comparison.json"))?;
-    require!(
-        comparison["complete_reports_equal"] == 450
-            && comparison["accepted_judgments"]
-                .as_object()
-                .map(|m| m.len())
-                == Some(4),
-        "old judgments changed"
-    );
     save(&g.out.join("legacy-comparison.json"), &comparison)?;
     let index = read(&oracle.join("snapshot-inventory.json"))?;
     for group in ["account_cases", "duel_cases"] {
@@ -340,13 +328,11 @@ fn compatibility(g: &mut Gate, old: &V) -> R<()> {
                     .join(format!("c24/captures/{name}.a.jsonl/tape.jsonl")),
             )
         };
-        let result: V = serde_json::from_str(&output(
-            Command::new("python3")
-                .args(["-E", "-s", "-B", "scripts/replacement_compatibility.py"])
-                .arg(&oracle)
-                .arg(relative)
-                .arg(&current),
-        )?)?;
+        let result = compatibility::compare(
+            &fs::read(oracle.join(relative))?,
+            &fs::read(&current)?,
+            &g.identity,
+        )?;
         save(&g.out.join(format!("projection-{name}.json")), &result)?;
         let mut expected = reference.clone();
         for k in ["scenario", "reference"] {

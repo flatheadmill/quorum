@@ -15,20 +15,20 @@ use std::{
 
 const LOCK: &str = "cf31af4bdbfc6bc289a762b58d93ded66737411fe723fd4c72c0afdc87263713";
 const TOOLCHAIN: &str = "1.95.0-aarch64-apple-darwin";
-const BASE: &str = "091dc3e757bd0187f6f6875c06b90d566cf60f52";
+const BASE: &str = "27c4c31e06ec5ffe49324c9bb6ae44c00a25bf07";
+const SOURCE: &str = "d2cfecd5b4ac992b26f61d122ac00012bc6b3f6e090367c0924c0b80507051e6";
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 macro_rules! require {
     ($test:expr,$($reason:tt)*) => { if !$test {return Err(format!($($reason)*).into())} };
 }
-#[cfg(test)]
 mod compatibility;
 mod controls;
 mod history;
 mod inventory;
-#[cfg(test)]
 mod legacy_reports;
 mod native;
 mod probes;
+mod replacement;
 mod seal;
 #[cfg(test)]
 mod tests;
@@ -61,17 +61,20 @@ fn field<'a>(v: &'a V, k: &str) -> R<&'a str> {
         .ok_or_else(|| format!("absent string {k}").into())
 }
 
-fn driver_hash(files: &BTreeMap<String, String>, pin: &str) -> R<String> {
-    let mut manifest = String::new();
+// Bind the exact Git delta (including deletions, modes and old/new object IDs)
+// and SHA-256 of every present file, not an exception list of allowed paths.
+fn driver_hash(files: &BTreeMap<String, String>, delta: &[u8], pin: &str) -> R<String> {
+    require!(
+        !delta.is_empty() && !files.is_empty(),
+        "empty driver or delta"
+    );
+    let mut manifest = format!("# {BASE} {}\n", hex(delta));
     for (path, digest) in files {
-        if path == "scripts/check-recorded-time-and-progress.sh"
-            || path.starts_with("tools/recorded-time-custody/")
-        {
-            manifest.push_str(&format!("{digest}  {path}\n"));
-        }
+        seal::relative(path)?;
+        manifest.push_str(&format!("{digest}  {path}\n"));
     }
     require!(
-        !manifest.is_empty() && hex(manifest.as_bytes()) == pin,
+        hex(manifest.as_bytes()) == pin,
         "driver differs from out-of-band pin"
     );
     Ok(manifest)
@@ -79,7 +82,7 @@ fn driver_hash(files: &BTreeMap<String, String>, pin: &str) -> R<String> {
 
 fn tools() -> R<V> {
     let mut tools = BTreeMap::new();
-    for name in ["git", "tar", "python3"] {
+    for name in ["git", "tar"] {
         let p = env::split_paths(&env::var_os("PATH").ok_or("missing PATH")?)
             .map(|dir| dir.join(name))
             .find(|f| f.is_file())
@@ -95,7 +98,6 @@ fn tools() -> R<V> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Run {
-    Review,
     Seat,
     NoProbes,
     BothProbes,
@@ -104,8 +106,13 @@ enum Run {
 impl Run {
     fn parse(mode: &str, args: &[String]) -> R<Self> {
         match (mode, args) {
-            ("review", []) => Ok(Self::Review),
-            ("seat", [_, _, _]) => Ok(Self::Seat),
+            ("seat", [seat, plan, pin])
+                if matches!(seat.as_str(), "bench" | "audit")
+                    && Path::new(plan).is_absolute()
+                    && seal::hash_text(pin) =>
+            {
+                Ok(Self::Seat)
+            }
             ("final", [flag]) if flag == "--no-probes" => Ok(Self::NoProbes),
             ("final", [root, bp, br, ap, ar])
                 if Path::new(root).is_absolute()
@@ -119,7 +126,7 @@ impl Run {
 
     fn probes(self) -> &'static str {
         match self {
-            Self::Review | Self::NoProbes => "none",
+            Self::NoProbes => "none",
             Self::Seat => "seat-only",
             Self::BothProbes => "bench+audit",
         }
@@ -208,42 +215,14 @@ impl Gate {
             "not detached"
         );
         require!(
-            self.invocation != Run::Review || self.revision == BASE,
-            "review base changed"
-        );
-        require!(
             file_hash(&root.join("Cargo.lock"))? == LOCK
-                && env::var("RUSTUP_TOOLCHAIN")? == TOOLCHAIN,
-            "wrong subject lock or toolchain"
-        );
-        require!(
-            git(
-                root,
-                &[
-                    "diff",
-                    "--name-only",
-                    BASE,
-                    "HEAD",
-                    "--",
-                    ".",
-                    ":!tools/recorded-time-custody",
-                    ":!scripts/check-recorded-time-and-progress.sh"
-                ]
-            )?
-            .is_empty(),
-            "non-driver change from reviewed base"
+                && env::var("RUSTUP_TOOLCHAIN")? == TOOLCHAIN
+                && seal::source(root)? == SOURCE,
+            "wrong subject lock, toolchain or product"
         );
         let dirty = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
-        require!(
-            dirty.is_empty()
-                || (self.invocation == Run::Review
-                    && dirty
-                        .lines()
-                        .all(|l| l.starts_with("?? tools/recorded-time-custody/")
-                            || l == "?? scripts/check-recorded-time-and-progress.sh")),
-            "changed checkout: {dirty}"
-        );
-        let imp = json!({"crate_name":"quorum","version":"0.1.0","dirty":false,"revision":self.revision,"source_sha256":seal::source(root)?});
+        require!(dirty.is_empty(), "changed checkout: {dirty}");
+        let imp = json!({"crate_name":"quorum","version":"0.1.0","dirty":false,"revision":self.revision,"source_sha256":SOURCE});
         require!(
             self.identity == imp,
             "wrong linked implementation {} != {imp}",
@@ -260,16 +239,34 @@ impl Gate {
             "runner lock differs from subject"
         );
         let mut hashes = BTreeMap::new();
-        for s in git(
-            root,
-            &["ls-files", "--cached", "--others", "--exclude-standard"],
-        )?
-        .lines()
-        {
-            hashes.insert(s.to_string(), file_hash(&root.join(s))?);
+        for s in git(root, &["ls-files"])?.lines() {
+            seal::relative(s)?;
+            let file = root.join(s);
+            require!(
+                fs::canonicalize(&file)? == file && file.is_file(),
+                "not a regular committed file: {s}"
+            );
+            hashes.insert(s.to_string(), file_hash(&file)?);
         }
+        let delta = Command::new("git")
+            .current_dir(root)
+            .args([
+                "diff-tree",
+                "-r",
+                "--no-commit-id",
+                "--no-abbrev",
+                "--no-renames",
+                "--raw",
+                BASE,
+                "HEAD",
+            ])
+            .output()?;
+        require!(
+            delta.status.success() && delta.stdout == fs::read(self.out.join("reviewed.delta"))?,
+            "changed reviewed delta"
+        );
         let pin = env::var("CUSTODY_DRIVER_SHA256")?;
-        let manifest = driver_hash(&hashes, &pin)?;
+        let manifest = driver_hash(&hashes, &delta.stdout, &pin)?;
         require!(
             fs::read_to_string(self.out.join("driver.sha256"))? == manifest,
             "changed launcher manifest"
@@ -278,7 +275,7 @@ impl Gate {
             json!({"implementation":imp,"tree":self.tree,"files":hashes,"driver_sha256":pin,"tools":tools()?,
             "quorum":file_hash(&self.q)?,"runner":file_hash(&env::current_exe()?)?,
             "toolchain":output(Command::new("rustc").arg("-vV"))?,"cargo":output(Command::new("cargo").arg("-V"))?,
-            "profile":"release","review_only":self.invocation == Run::Review}),
+            "profile":"release","review_only":false}),
         )
     }
     fn run(&mut self, args: &[String]) -> R<()> {
@@ -313,6 +310,9 @@ impl Gate {
 
 fn main() -> R<()> {
     let a: Vec<_> = env::args().skip(1).collect();
+    if a.first().is_some_and(|arg| arg == "replacement") {
+        return replacement::command(&a[1..]);
+    }
     require!(
         a.len() >= 5,
         "use scripts/check-recorded-time-and-progress.sh"
@@ -347,7 +347,6 @@ fn main() -> R<()> {
     save(&g.out.join("not-run-or-blocked.json"), &json!(g.todo))?;
     let state = match &r {
         Ok(()) if g.invocation == Run::Seat => "seat-only",
-        Ok(()) if g.invocation == Run::Review => "review-only",
         Ok(()) => "reproduced",
         Err(_) => "blocked",
     };

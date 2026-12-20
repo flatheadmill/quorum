@@ -3,16 +3,13 @@
 This is an inventory and a reproducer, **not a protocol judge**. Quorum's
 readers, the accepted evidence and the literal Rust tests supply the answers.
 Use the shell entry from this repository. Never use a workspace target as input.
-A nonzero exit, missing seal, missing result, `blocked`, `seat-only` or
-`review-only` is **not** a candidate reproduction. Even `reproduced` is not
-acceptance: the primary still judges the findings, independence and scope.
+A nonzero exit, missing seal, missing result, `blocked` or `seat-only`
+is **not** a candidate reproduction. Even `reproduced` is not acceptance: the primary still judges the findings, independence and scope.
 
 ## No-crash comparison boundary
 
-The Rust port is exercised by tool tests only in this slice. The running
-driver still calls its original helpers. The comparison takes a sealed
-schema-1 reference, a schema-2 capture and an independently established
-build identity. It is not a general tape validator.
+The Rust comparison takes a sealed schema-1 reference, a schema-2
+capture and an independently established build identity. It is not a general tape validator.
 
 Compare headers by field, not key order. After checking and removing only
 the authorized additions, write the capture body as compact JSONL in the
@@ -30,40 +27,94 @@ outside i64/u64 must not silently round to a float. Non-JSON numbers such
 as NaN are not supported. These limits take precedence over permissive
 parsing by the historical helper.
 
-## Invocation
+## Replacement baseline
 
-The primary pins the SHA-256 of `driver.sha256` separately from the
-candidate commit. It lists **all** driver files, including this document
-and the launcher, in C-locale relative-path order (lowercase SHA-256, two
-spaces, path, LF). First authenticate the external manifest against that
-pin and verify the launcher's bytes against its entry from a trusted shell
-**before invoking it**. Do not rely on a substituted launcher to check
-itself. In every mode the launcher recomputes the complete driver pin in
-the fresh checkout before building. Outside review it also requires that
-the full path delta from the base is precisely that set. The runner checks
-the hashes again. Never substitute a pin computed from a proposed subject.
-
-Pinned host: aarch64-apple-darwin, Rust 1.95.0 and corresponding Cargo,
-Clippy and rustfmt via rustup; cached locked dependencies; Git, system tar
-(including zip), Python 3 for the two unchanged hash-pinned compatibility
-helpers. No network fetches. Use a trusted host and local read-only sources.
-Give a full commit, the stacks directory and a nonexistent output directory
-outside the checkout and evidence. Scratch is fresh under /private/tmp,
-reported on stderr and retained on failure. Budget several GB. A launcher or
-build failure before runner startup leaves no valid seal. Review runs accept
-**only** the base below and overlay the driver, not protocol or test edits.
+From the project root, with locked dependencies cached:
 
 ```sh
-scripts/check-recorded-time-and-progress.sh --review --driver-sha256 "$DRIVER" \
-  --candidate 091dc3e757bd0187f6f6875c06b90d566cf60f52 \
-  --inputs "$STACKS" --out "$NEW_OUTPUT"
+bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY_ORACLE"
 ```
 
-After review, commit and separate pinning of a candidate containing this
-driver and no unrelated changes since that base, use the committed path.
-For Recorded Time and Progress, reproduce the original obligations,
-including how the readers treat retained challenge tapes, **without a
-new external experiment**:
+One argument only. The external experiment belonged to `c24efe4`.
+The baseline uses the working checkout, not a detached custody subject.
+It verifies the entire oracle before replacing `target/replacement-evidence/`
+and clearing the test-produced faulty-answer tape in `target/duel-evidence/`.
+Only a successful run seals the results and validation transcript. Never
+interpret `baseline: complete` as external acceptance or full reproduction.
+
+`c24.jsonl` is the accepted manifest's ordered `.tapes[]` (one compact
+sorted-key object plus LF per line; original manifest SHA-256 in
+`replacement::C24`). Custody compares all 124 records and the ordered
+48 names to the sealed c24 inventory. The baseline needs only this embedded
+extract and the oracle. No registry query or scan of target selects cases.
+Capture those 48 names twice. The other 76 roles are 39 Raft and 29 Paxos
+sweep roles and eight controls produced by the fresh tests. Require the exact four test-directory tape sets and judgments against
+c24, accounting for the checked source-hash field in Raft cuts. Verify
+all 124 c24 digests by hashing the checked header with only the producer
+tuple set to c24, then the fresh, untouched body. No restamped tape is
+written. Keep inspect, prefixes, replay (five expected divergences),
+vote and account streams, checking them against the linked Rust readers.
+
+Both paths use the same no-crash projection and legacy report checks.
+Verify 1,049 sealed members; examine the 218 account and seven Duel inputs
+with the linked account. Require the identified debug CLI's stdout to match
+both the linked rendering and the sealed bytes in each form. Record the
+unchanged four judgment hashes, not new judgments. Identical reports
+alone do not identify the executable.
+
+## Custody admission
+
+Use the pinned aarch64-apple-darwin host, rustup Rust 1.95.0 and matching
+Cargo, Clippy and rustfmt, cached locked dependencies, Git and system tar
+(including zip). Use trusted local, read-only inputs. No network fetches.
+Give a clean checkout at the full candidate revision, stacks and a fresh
+output path outside both. Budget several GB under /private/tmp for the
+fresh detached build. A launcher or build failure is not a valid run.
+
+Review the exact change from `27c4c31`, not a class of allowed paths.
+The old `--review` overlay is historical; use that revision to inspect
+it. For a draft, review a clean private commit instead. Do not change
+the product (source digest `d2cfecd5…`), dependencies or feature graph.
+After review, the primary prepares two files **outside** the tree from
+a trusted checkout. The first is Git's raw delta, including object IDs,
+modes and deletions (a rename is delete + add). The second binds that
+delta and every file's bytes, including unchanged driver data. No local Cargo configuration. Paths must
+be regular, portable names; use the index's byte order. In a trusted shell:
+
+```sh
+set -eu
+export LC_ALL=C
+base=27c4c31e06ec5ffe49324c9bb6ae44c00a25bf07
+git diff-tree -r --no-commit-id --no-abbrev --no-renames --raw "$base" HEAD > "$REVIEW/reviewed.delta"
+delta=$(shasum -a 256 "$REVIEW/reviewed.delta")
+git ls-files > "$REVIEW/paths"
+{
+  printf '# %s %s\n' "$base" "${delta%% *}"
+  while IFS= read -r path; do shasum -a 256 -- "$path"; done < "$REVIEW/paths"
+} > "$REVIEW/driver.sha256"
+shasum -a 256 "$REVIEW/driver.sha256"
+```
+
+Distribute the full commit and the last SHA-256 separately. **Before**
+running any candidate code, independently authenticate the manifest
+and launcher in the clean checkout using the received pins, not pins
+derived from the subject under test:
+
+```sh
+set -eu
+test "$(git rev-parse HEAD)" = "$CANDIDATE"
+test -z "$(git status --porcelain --untracked-files=all)"
+printf '%s  %s\n' "$DRIVER" "$REVIEW/driver.sha256" | shasum -a 256 -c -
+launcher=scripts/check-recorded-time-and-progress.sh
+test ! -L "$launcher"
+grep -Fx "$(shasum -a 256 "$launcher")" "$REVIEW/driver.sha256"
+shasum -a 256 --quiet -c "$REVIEW/driver.sha256"
+```
+
+The authenticated launcher regenerates the delta and manifest in the
+detached checkout and checks the pin **before building**. The Rust runner
+rechecks them and the subject before and after custody. The full run
+without a new external experiment is:
 
 ```sh
 scripts/check-recorded-time-and-progress.sh --candidate "$CANDIDATE" --driver-sha256 "$DRIVER" \
@@ -106,10 +157,8 @@ one independent execution and a separate gate reproduction.
   a hardlink exception: 575 links within external-probes to previously
   listed regular members. Verify all member hashes including these.
   Never run an archived executable.
-  `helpers.sha256` covers both existing Python scripts, including the import.
-  They see only the pinned historical oracle and the detached run's fresh
-  products in their original contract. Record resolved paths, versions
-  and hashes of Git, tar and Python. No case discovery from build output.
+  Record resolved paths, versions and hashes of Git and tar. No case
+  discovery from build output.
 - `claims.tsv`: scope, family, count, archive, expected verdict histogram.
   Require exact B literals, separate supplements, controls and inline
   cases. Compare the closed 1,663 names with both library and CLI. The

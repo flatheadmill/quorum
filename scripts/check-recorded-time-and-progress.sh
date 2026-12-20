@@ -11,7 +11,7 @@ set -eu
 repo=$1
 script=scripts/check-recorded-time-and-progress.sh
 tool=tools/recorded-time-custody
-base=091dc3e757bd0187f6f6875c06b90d566cf60f52
+base=27c4c31e06ec5ffe49324c9bb6ae44c00a25bf07
 fail() { echo "$*" >&2; exit 1; }
 canon() { (cd -P -- "$1" && pwd -P); }
 
@@ -23,11 +23,11 @@ while [ "$#" -gt 0 ]; do
     case " $seen " in *" $1 "*) fail "duplicate argument: $1";; esac
     seen="$seen $1"
     case "$1" in
-        --review|--no-probes) :;;
+        --review) fail "overlay review belongs to the historical 27c4c31 launcher";;
+        --no-probes) :;;
         *) case "${2-}" in ''|--*) fail "missing value: $1";; esac;;
     esac
     case "$1" in
-        --review) [ "$mode" = final ] || fail "conflicting mode"; mode=review; shift; continue;;
         --no-probes) [ "$mode" = final ] || fail "conflicting mode"; mode=no-probes; shift; continue;;
         --seat) [ "$mode" = final ] || fail "conflicting mode"; mode=seat; seat=$2;;
         --driver-sha256) driver=$2;;
@@ -50,9 +50,6 @@ case "$rev" in *[!0-9a-f]*) fail "not a commit id";; esac
 digest() { case "$1" in *[!0-9a-f]*) fail "bad digest";; esac; [ "${#1}" = 64 ] || fail "missing digest"; }
 digest "$driver"
 case "$mode" in
-    review)
-        [ "$rev" = "$base" ] && [ -n "$inputs" ] && [ -z "$plan$pin$probes$bench$br$audit$ar" ] || fail "review is base-only, no probes"
-        set --;;
     seat)
         [ -n "$plan" ] && [ -z "$inputs$probes$bench$br$audit$ar" ] || fail "one isolated --plan required"
         case "$seat" in bench|audit) :;; *) fail "unknown seat";; esac
@@ -68,6 +65,8 @@ esac
 for parent in "$repo" "$inputs" "$probes"; do
     [ -z "$parent" ] || case "$out/" in "$parent/"*) fail "nested output";; esac
 done
+[ "$(git -C "$repo" rev-parse HEAD)" = "$rev" ] &&
+    [ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ] || fail "need clean launcher checkout at candidate"
 mkdir "$out"
 tmp=$(mktemp -d /private/tmp/quorum-gate.XXXXXXXX)
 echo "scratch: $tmp" >&2
@@ -82,26 +81,27 @@ subject=$tmp/subject
     cd "$subject"
     git checkout --quiet --detach "$rev"
     [ "$(git rev-parse HEAD)" = "$rev" ] && [ -z "$(git status --porcelain)" ] || fail "not a clean candidate"
-    if [ "$mode" = review ]; then
-        mkdir -p "$tool/src"
-        cp "$repo/$script" "$script"
-        for f in .gitignore Cargo.toml Cargo.lock README.md SEAT.md; do
-            cp "$repo/$tool/$f" "$tool/"
-        done
-        cp "$repo/$tool/"*.sb "$repo/$tool/"*.sha256 "$repo/$tool/"*.tsv "$tool/"
-        cp "$repo/$tool/src/"*.rs "$tool/src/"
-    fi
     cmp "$repo/$script" "$script"
-    git ls-files --cached --others --exclude-standard -- "$script" "$tool" >"$tmp/paths"
-    LC_ALL=C sort "$tmp/paths" >"$tmp/driver.paths"
-    if [ "$mode" != review ]; then
-        git diff --name-only --no-renames "$base" HEAD >"$tmp/delta"
-        cmp "$tmp/driver.paths" "$tmp/delta" || fail "candidate delta differs from driver paths"
-    fi
-    while IFS= read -r file; do
-        [ -f "$file" ] && [ ! -L "$file" ] || fail "not a driver file"
-        /usr/bin/shasum -a 256 "$file"
-    done <"$tmp/driver.paths" >"$out/driver.sha256"
+    for dir in . "$tool"; do
+        for file in config config.toml; do [ ! -e "$dir/.cargo/$file" ] || fail "subject Cargo config"; done
+    done
+    git diff --exit-code "$base" HEAD -- src Cargo.toml Cargo.lock build.rs || fail "product changed"
+    # A pinned delta includes deletions and modes. Bind *all* present bytes
+    # as well, including unchanged driver files, before running any build.
+    git diff-tree -r --no-commit-id --no-abbrev --no-renames --raw "$base" HEAD >"$out/reviewed.delta"
+    [ -s "$out/reviewed.delta" ] || fail "missing reviewed delta"
+    delta=$(/usr/bin/shasum -a 256 "$out/reviewed.delta")
+    git ls-files --stage >"$tmp/index"
+    awk -F '\t' 'NF != 2 || $2 !~ /^[a-zA-Z0-9_.\/-]+$/ {exit 1}' "$tmp/index" || fail "unsafe index path"
+    {
+        printf '# %s %s\n' "$base" "${delta%% *}"
+        while read -r index_mode oid stage file; do
+            case "$index_mode:$stage" in 100644:0|100755:0) :;; *) fail "non-regular index entry";; esac
+            [ -f "$file" ] && [ ! -L "$file" ] &&
+                [ "$(git hash-object --no-filters -- "$file")" = "$oid" ] || fail "not the committed bytes: $file"
+            /usr/bin/shasum -a 256 -- "$file"
+        done <"$tmp/index"
+    } >"$out/driver.sha256"
     actual=$(/usr/bin/shasum -a 256 "$out/driver.sha256")
     [ "${actual%% *}" = "$driver" ] || fail "unreviewed driver"
     export CUSTODY_DRIVER_SHA256="$driver"

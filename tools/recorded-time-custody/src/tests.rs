@@ -12,7 +12,7 @@ fn gate(label: &str) -> Gate {
         bundles: BTreeMap::new(),
         work: d.clone(),
         out: d.clone(),
-        invocation: Run::Review,
+        invocation: Run::NoProbes,
         identity: json!({"subject":"test"}),
         tree: "tree".into(),
         revision: BASE.into(),
@@ -177,10 +177,15 @@ fn empty_queue_does_not_hide_a_missing_or_duplicated_receipt() -> R<()> {
 fn driver_pin_covers_code_and_claims() -> R<()> {
     let k = "tools/recorded-time-custody/controls.tsv";
     let mut files = BTreeMap::from([(k.to_string(), hex(b"accepted"))]);
-    let pin = hex(format!("{}  {k}\n", files[k]).as_bytes());
-    driver_hash(&files, &pin)?;
+    let delta = b"deletion";
+    let pin = hex(format!("# {BASE} {}\n{}  {k}\n", hex(delta), files[k]).as_bytes());
+    driver_hash(&files, delta, &pin)?;
+    assert!(driver_hash(&files, b"restored", &pin).is_err());
+    let mut extra = files.clone();
+    extra.insert("docs/tape.md".into(), hex(b"unreviewed"));
+    assert!(driver_hash(&extra, delta, &pin).is_err());
     files.insert(k.to_owned(), hex(b"substitution"));
-    assert!(driver_hash(&files, &pin).is_err());
+    assert!(driver_hash(&files, delta, &pin).is_err());
     Ok(())
 }
 #[test]
@@ -258,8 +263,16 @@ fn committed_reproduction_requires_an_explicit_choice() -> R<()> {
     assert_eq!(g.invocation.probes(), "none");
     inventory::probe_obligations(&mut g)?;
     assert!(g.todo.is_empty());
+    assert!(Run::parse("review", &[]).is_err());
     assert!(Run::parse("review", std::slice::from_ref(&flag)).is_err());
     assert!(Run::parse("final", &[flag.clone(), LOCK.into()]).is_err());
+    let mut seat = [String::from("bench"), String::from("/plan"), LOCK.into()];
+    assert_eq!(Run::parse("seat", &seat)?, Run::Seat);
+    for i in 0..3 {
+        let saved = std::mem::replace(&mut seat[i], flag.clone());
+        assert!(Run::parse("seat", &seat).is_err());
+        seat[i] = saved;
+    }
     let mut args = vec![String::from("/experiments")];
     for _ in 0..4 {
         args.push(LOCK.into());

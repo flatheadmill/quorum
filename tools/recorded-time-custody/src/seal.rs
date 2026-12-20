@@ -152,7 +152,6 @@ pub fn sources(g: &Gate) -> R<()> {
     for d in g.bundles.values() {
         require!(covered.contains(d), "unsealed bundle {}", d.display());
     }
-    verify(Path::new("."), include_str!("../helpers.sha256"))?;
     verify(
         Path::new("."),
         &fs::read_to_string(g.bundle("tests").join("tests.sha256"))?,

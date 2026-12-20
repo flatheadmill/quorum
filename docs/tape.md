@@ -58,13 +58,18 @@ compatibility oracle, not a freshly generated answer key:
 bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY_ORACLE"
 ```
 
-It replaces only `target/replacement-evidence/`, retains a full transcript,
-source/input manifests and checksums, and runs the native recovery evidence
-and exact historical comparisons. An optional second argument supplies the
-external probe bundle. Missing probes are **incomplete**, not a passing
-adversarial review. Earlier `check-slice2`, `check-calm`, `check-paxos-account`
-and `check-duel` scripts describe their accepted historical revisions; they
-are not the replacement-contract evidence entry point.
+Give exactly one argument. The command replaces `target/replacement-evidence/`
+and clears the generated faulty-answer tape in `target/duel-evidence/` before
+running the tests. It captures the 48 accepted names twice, checks all 124
+roles (five expected replay divergences), compares six projections and
+regenerates 450 complete historical reports. It retains the validation
+transcript, manifests and seal. See the [custody tool](../tools/recorded-time-custody/README.md)
+for the inventory and the separate full reproduction command.
+
+This is a baseline, **not** full custody or external acceptance. The second
+argument belonged to the external experiment at `c24efe4` and is refused.
+Earlier `check-slice2`, `check-calm`, `check-paxos-account` and `check-duel`
+scripts describe their historical revisions, not this command.
 
 ## Schema 3: recorded wake custody
 

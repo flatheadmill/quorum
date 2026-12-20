@@ -3,7 +3,7 @@
 use super::*;
 use quorum::paxos_account;
 
-const PIN: &str = "c1e1a171510eb3b3fa766236b71c5f236219226e2d52716435f2484e9ecbe85e";
+pub(super) const PIN: &str = "c1e1a171510eb3b3fa766236b71c5f236219226e2d52716435f2484e9ecbe85e";
 const GROUPS: [(&str, usize); 2] = [("account_cases", 218), ("duel_cases", 7)];
 
 struct Oracle {
@@ -105,7 +105,7 @@ impl Oracle {
 
 // Only the comparison receipt uses the old helper's ASCII-escaped JSON.
 // The two account reports above are always raw stdout, including final LFs.
-fn receipt(value: &V) -> R<String> {
+pub(super) fn receipt(value: &V) -> R<String> {
     use std::fmt::Write;
     let mut text = String::new();
     for unit in serde_json::to_string_pretty(value)?.encode_utf16() {
@@ -117,6 +117,18 @@ fn receipt(value: &V) -> R<String> {
     }
     text.push('\n');
     Ok(text)
+}
+
+pub(super) fn summary(result: &V) -> R<String> {
+    require!(
+        result["complete_reports_equal"] == 450
+            && result["accepted_judgments"].as_object().map(|m| m.len()) == Some(4),
+        "old judgments changed"
+    );
+    Ok(format!(
+        "Legacy compatibility: {} account + {} Duel inputs; all {} complete reports byte-identical; four accepted judgment hashes unchanged.",
+        result["account_cases"], result["duel_cases"], result["complete_reports_equal"]
+    ))
 }
 
 /// The caller supplies a freshly built, independently identified CLI and
