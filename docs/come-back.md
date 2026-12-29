@@ -107,3 +107,6 @@ checks Zero's own history at each lookup reply. It keeps completed
 pages across the crash but throws away unpublished claims and the
 old return path. Recovering from a bad record, lacking a local answer
 and quietly opening the wrong book are three different problems.
+
+Now give Ada [two unfinished orders](two-orders.md). Which question
+did the old letter answer?

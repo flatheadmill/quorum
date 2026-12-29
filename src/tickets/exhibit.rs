@@ -1,11 +1,11 @@
-//! One order, three endings, two returns. Borrow the ordinary timed
+//! Ticket desk exhibits. Borrow the ordinary timed
 //! configurations, not the frozen progress scripts or their judgments.
 use super::*;
 use crate::{InputId, Simulator, scenarios, tape::Header};
 use serde_json::json;
 use std::io::Write;
 
-pub(crate) const NAMES: [&str; 10] = [
+pub(crate) const NAMES: [&str; 14] = [
     "one-order-paxos-claim",
     "one-order-paxos-held",
     "one-order-paxos-delivered",
@@ -16,6 +16,10 @@ pub(crate) const NAMES: [&str; 10] = [
     "come-back-paxos-held",
     "come-back-raft-claim",
     "come-back-raft-held",
+    "two-orders-paxos-overlap",
+    "two-orders-paxos-serial",
+    "two-orders-raft-overlap",
+    "two-orders-raft-serial",
 ];
 
 const ZERO: NodeId = NodeId(0);
@@ -29,7 +33,7 @@ pub(crate) fn header(name: &str) -> Result<Header> {
         crate::raft_time::header("R.stale.0000")?
     };
     h.scenario = name.into();
-    let returning = name.starts_with("come-back-");
+    let returning = !name.starts_with("one-order-");
     for spec in &mut h.nodes {
         spec.config = json!(desk::Config {
             customer: ADA,
@@ -94,17 +98,22 @@ fn play(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
     if !name.ends_with("-claim") {
         s.pause(ZERO)?;
     }
-    if name.ends_with("-held") {
+    if name.ends_with("-held") || name.starts_with("two-orders-") {
         s.partition(ZERO, ADA, 2)?;
     }
     s.run(30)?;
-    if name.starts_with("come-back-") {
-        come_back(&mut s, name.ends_with("-held"))?;
+    if name.starts_with("two-orders-") {
+        restart(&mut s, true)?;
+        two_orders(&mut s, name.ends_with("-overlap"))?;
+    } else if name.starts_with("come-back-") {
+        let held = name.ends_with("-held");
+        restart(&mut s, held)?;
+        come_back(&mut s, held)?;
     }
     Ok(s)
 }
 
-fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
+fn restart(s: &mut Simulator, held: bool) -> Result<()> {
     if held {
         s.crash(ZERO)?;
         s.partition(ZERO, ADA, 60)?;
@@ -117,7 +126,10 @@ fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
     // for its delivery: a loopback is not blocked by a peer partition.
     s.run(31)?;
     s.recover(ZERO)?;
-    s.spawn(VIA)?;
+    s.spawn(VIA)
+}
+
+fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
     s.client_message(ADA, json!({"lookup_via":VIA}))?;
     s.run(35)?;
     if !held {
@@ -126,6 +138,32 @@ fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
         s.client_message(ADA, json!({"lookup_via":VIA}))?;
         s.run(58)?;
     }
+    Ok(())
+}
+
+fn two_orders(s: &mut Simulator, overlap: bool) -> Result<()> {
+    // Hold the submission, not its reply. The direct road back opens
+    // at 90, four steps before this new question can reach Zero.
+    s.partition(ADA, ZERO, 63)?;
+    let second = Order {
+        name: Name {
+            customer: "Ada".into(),
+            order: 2,
+        },
+        work: "regular".into(),
+    };
+    if overlap {
+        s.client_message(ADA, &second)?;
+    }
+    s.client_message(
+        ADA,
+        json!({"lookup":{"customer":"Ada","order":1},"lookup_via":VIA}),
+    )?;
+    s.run(35)?;
+    if !overlap {
+        s.client_message(ADA, &second)?;
+    }
+    s.run(100)?;
     Ok(())
 }
 

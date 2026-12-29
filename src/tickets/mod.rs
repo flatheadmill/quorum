@@ -1,4 +1,4 @@
-//! One order at a ticket desk. Only the order goes into the protocol;
+//! Orders at a ticket desk. Only the order goes into the protocol;
 //! the attempt travels between the two ends of the conversation.
 use crate::{
     Context, NodeId, Result, Slot,
@@ -54,7 +54,7 @@ struct Reply {
     ticket: Ticket,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
     attempt: u64,
@@ -62,7 +62,7 @@ struct Lookup {
     via: NodeId,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Unknown {
     attempt: u64,
