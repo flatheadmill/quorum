@@ -82,4 +82,23 @@ also published A1 in Multi-Paxos (320, 329), but not yet in Raft.
 
 These are composite tapes. The protocol-only accounts don't attest
 to them. This opening stops here: no restart, lookup, changed work,
-retry or independent check of the ticket computation is demonstrated.
+or retry is demonstrated.
+
+## A desk that gives the right answer too soon
+
+Run `cargo test --locked --offline --test ticket_witness -- --nocapture`.
+The [test](../tests/ticket_witness.rs) checks the six films and then
+changes what the participants do, not what the tape says they did.
+A test double lets the desk send ticket one before saving the page.
+By the time Ada hears, the page is there. Look only at the final book
+and the mistake disappears.
+
+The other controls omit the claim, send a plausible but wrong number,
+or let the customer record acceptance without hearing a reply. Strict
+replay with the same faulty participants reproduces all four mistakes.
+Replay with the ordinary participants detects a divergence. A separate
+reader asks a different question: did the earlier rows justify this act?
+It checks the desk's own claims at publication, publication at send,
+and the dispatch behind Ada's decision. It knows the one order in this
+exhibit and its correct number. It neither proves consensus nor checks
+arbitrary ticket histories.
