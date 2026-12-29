@@ -30,6 +30,9 @@ In the first row Ada has two unfinished orders when she asks for A1.
 In the second she never does. At 90 in **both** films A2 is still
 on the road to Zero. The overlap is at **Ada**, not the desk.
 
+Four only forwarded a lookup to Zero. What if Ada submits the
+original work again, this time at [another desk](another-desk.md)?
+
 In Multi-Paxos compare lines 354–393 of the pair. In Raft compare
 346–385. These are one-based JSONL lines. Then compare the entire
 stretch from step 36 to just before A2 arrives. Even the sequence

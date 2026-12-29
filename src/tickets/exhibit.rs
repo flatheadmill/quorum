@@ -5,7 +5,7 @@ use crate::{InputId, Simulator, scenarios, tape::Header};
 use serde_json::json;
 use std::io::Write;
 
-pub(crate) const NAMES: [&str; 14] = [
+pub(crate) const NAMES: [&str; 16] = [
     "one-order-paxos-claim",
     "one-order-paxos-held",
     "one-order-paxos-delivered",
@@ -20,9 +20,13 @@ pub(crate) const NAMES: [&str; 14] = [
     "two-orders-paxos-serial",
     "two-orders-raft-overlap",
     "two-orders-raft-serial",
+    "another-desk-paxos-retry",
+    "another-desk-raft-retry",
 ];
 
 const ZERO: NodeId = NodeId(0);
+const ONE: NodeId = NodeId(1);
+const TWO: NodeId = NodeId(2);
 const ADA: NodeId = NodeId(3);
 const VIA: NodeId = NodeId(4);
 
@@ -33,11 +37,11 @@ pub(crate) fn header(name: &str) -> Result<Header> {
         crate::raft_time::header("R.stale.0000")?
     };
     h.scenario = name.into();
-    let returning = !name.starts_with("one-order-");
+    let with_office = name.starts_with("come-back-") || name.starts_with("two-orders-");
     for spec in &mut h.nodes {
         spec.config = json!(desk::Config {
             customer: ADA,
-            office: (returning && spec.node == ZERO).then_some(VIA),
+            office: (with_office && spec.node == ZERO).then_some(VIA),
             protocol: spec.clone()
         });
         spec.algorithm = DESK.into();
@@ -47,7 +51,7 @@ pub(crate) fn header(name: &str) -> Result<Header> {
         algorithm: CUSTOMER.into(),
         config: json!(ZERO),
     });
-    if returning {
+    if with_office {
         h.nodes.push(NodeSpec {
             node: VIA,
             algorithm: OFFICE.into(),
@@ -75,13 +79,13 @@ fn play(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
 mod stamps;
 
 fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
-    for id in [ZERO, NodeId(1), NodeId(2), ADA] {
+    for id in [ZERO, ONE, TWO, ADA] {
         s.spawn(id)?;
     }
     s.run(26)?;
     // The order reaches Zero at 27. Let One supply the deciding vote;
     // keep Two's response out of the same delivery batch.
-    s.partition(NodeId(2), ZERO, 8)?;
+    s.partition(TWO, ZERO, 8)?;
     s.client_message(
         ADA,
         Order {
@@ -105,35 +109,43 @@ fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
     if !name.ends_with("-claim") {
         s.pause(ZERO)?;
     }
-    if name.ends_with("-held") || name.starts_with("two-orders-") {
+    let held = name.ends_with("-held")
+        || name.starts_with("two-orders-")
+        || name.starts_with("another-desk-");
+    if held {
         s.partition(ZERO, ADA, 2)?;
     }
     s.run(30)?;
-    if name.starts_with("two-orders-") {
-        restart(&mut s, true)?;
-        two_orders(&mut s, name.ends_with("-overlap"))?;
-    } else if name.starts_with("come-back-") {
-        let held = name.ends_with("-held");
-        restart(&mut s, held)?;
-        come_back(&mut s, held)?;
+    if name.starts_with("one-order-") {
+        return Ok(s);
+    }
+    restart_zero(&mut s, held)?;
+    if name.starts_with("another-desk-") {
+        another_desk(&mut s)?;
+    } else {
+        s.spawn(VIA)?;
+        if name.starts_with("two-orders-") {
+            two_orders(&mut s, name.ends_with("-overlap"))?;
+        } else {
+            come_back(&mut s, held)?;
+        }
     }
     Ok(s)
 }
 
-fn restart(s: &mut Simulator, held: bool) -> Result<()> {
+fn restart_zero(s: &mut Simulator, held: bool) -> Result<()> {
     if held {
         s.crash(ZERO)?;
         s.partition(ZERO, ADA, 60)?;
     }
-    for peer in [NodeId(1), NodeId(2)] {
+    for peer in [ONE, TWO] {
         s.partition(peer, ZERO, 8)?;
         s.partition(ZERO, peer, 8)?;
     }
     // The Paxos proposer sent Chosen even to itself. Leave Zero down
     // for its delivery: a loopback is not blocked by a peer partition.
     s.run(31)?;
-    s.recover(ZERO)?;
-    s.spawn(VIA)
+    s.recover(ZERO)
 }
 
 fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
@@ -170,6 +182,29 @@ fn two_orders(s: &mut Simulator, overlap: bool) -> Result<()> {
     if !overlap {
         s.client_message(ADA, &second)?;
     }
+    s.run(100)?;
+    Ok(())
+}
+
+fn another_desk(s: &mut Simulator) -> Result<()> {
+    // By now even the Raft follower has published A1. Keep One
+    // apart from its peers for the entire rest of the exhibit.
+    s.run(56)?;
+    s.crash(ONE)?;
+    for peer in [ZERO, TWO] {
+        s.partition(peer, ONE, 45)?;
+        s.partition(ONE, peer, 45)?;
+    }
+    s.recover(ONE)?;
+    s.client_message(ADA, json!({"retry":{"customer":"Ada","order":1},"at":ONE}))?;
+    s.run(58)?;
+
+    // Keep A2 on the road until after Zero's original letter arrives.
+    s.partition(ADA, ZERO, 36)?;
+    s.client_message(
+        ADA,
+        json!({"name":{"customer":"Ada","order":2},"work":"regular"}),
+    )?;
     s.run(100)?;
     Ok(())
 }

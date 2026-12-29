@@ -20,6 +20,22 @@ enum Record {
     Published(Page),
 }
 
+// Refuse the offer, not the original order. Don't enclose a ticket.
+#[derive(Serialize)]
+struct Conflict {
+    attempt: u64,
+    conflict: Order,
+}
+
+impl Ticket {
+    fn reply(&self, attempt: u64) -> Reply {
+        Reply {
+            attempt,
+            ticket: self.clone(),
+        }
+    }
+}
+
 enum Dialect {
     Paxos,
     Raft,
@@ -59,6 +75,10 @@ struct Desk {
 }
 
 pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::Node>> {
+    Ok(Box::new(restore(spec, records)?))
+}
+
+fn restore(spec: &NodeSpec, records: &[Value]) -> Result<Desk> {
     let Config {
         customer,
         office,
@@ -93,7 +113,7 @@ pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::N
         raft_time::cases::ALGORITHM => (Dialect::Raft, raft_time::construct(&protocol, &saves)?),
         _ => return Err("unsupported ticket protocol".into()),
     };
-    Ok(Box::new(Desk {
+    Ok(Desk {
         customer,
         office,
         dialect,
@@ -101,7 +121,7 @@ pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::N
         book,
         waiting: vec![],
         claims: BTreeMap::new(),
-    }))
+    })
 }
 
 impl Desk {
@@ -111,13 +131,7 @@ impl Desk {
         assert_eq!(q.via, from);
         let attempt = q.attempt;
         match self.book.issued.get(&q.lookup) {
-            Some(ticket) => ctx.send(
-                from,
-                Reply {
-                    attempt,
-                    ticket: ticket.clone(),
-                },
-            ),
+            Some(ticket) => ctx.send(from, ticket.reply(attempt)),
             None => ctx.send(
                 from,
                 Unknown {
@@ -142,13 +156,7 @@ impl Desk {
                     if ask.submit != ticket.order {
                         return true;
                     }
-                    ctx.send(
-                        self.customer,
-                        Reply {
-                            attempt: ask.attempt,
-                            ticket: ticket.clone(),
-                        },
-                    );
+                    ctx.send(self.customer, ticket.reply(ask.attempt));
                     false
                 });
             }
@@ -169,6 +177,18 @@ impl time::Node for Desk {
                 }
                 assert_eq!(*from, self.customer);
                 let ask = Submit::deserialize(payload).expect("ticket request");
+                // A published name has a final binding. Answer on this
+                // new route before registering a waiter or proposing.
+                if let Some(ticket) = self.book.issued.get(&ask.submit.name) {
+                    let attempt = ask.attempt;
+                    if ticket.order == ask.submit {
+                        ctx.send(*from, ticket.reply(attempt));
+                    } else {
+                        let conflict = ask.submit;
+                        ctx.send(*from, Conflict { attempt, conflict });
+                    }
+                    return None;
+                }
                 proposal = Input {
                     event: self.dialect.propose(&ask.submit),
                     ..*input
@@ -194,5 +214,125 @@ impl time::Node for Desk {
             }
         }
         schedule
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        InputId,
+        projection::Projection,
+        scenarios,
+        time::{LocalTime, Node},
+    };
+
+    const ONE: NodeId = NodeId(1);
+    const ADA: NodeId = NodeId(3);
+
+    fn turn(desk: &mut Desk, tick: u64, event: Event) -> (Vec<Desire>, Option<Schedule>) {
+        let input = Input {
+            input_id: InputId(tick),
+            observed_at: LocalTime(tick),
+            to: ONE,
+            event,
+        };
+        let mut out = vec![];
+        let schedule = desk.receive(&mut Context::new(ONE, &mut out), &input);
+        (out, schedule)
+    }
+
+    fn ask(payload: Value) -> Event {
+        Event::Message { from: ADA, payload }
+    }
+
+    #[test]
+    fn a_vote_is_not_a_binding() -> Result<()> {
+        let name = json!({"customer":"Ada","order":1});
+        for protocol in ["paxos", "raft"] {
+            let film = format!("another-desk-{protocol}-retry");
+            let s = scenarios::capture(&film, Box::new(std::io::sink()))?;
+            let end = s.rows().partition_point(|r| r.when <= 28);
+            let p = Projection::from_rows(&s.rows()[..end])?;
+            let h = p.header.unwrap();
+            let spec = h.nodes.iter().find(|s| s.node == ONE).unwrap();
+            // One has already saved A1 in its protocol records, but
+            // hasn't published it. Neither ticket nor refusal is due.
+            let saves = &p.persistent[&ONE];
+            let record = &saves.last().unwrap()["protocol"];
+            let order = json!({"name":name, "work":"regular"});
+            if protocol == "paxos" {
+                assert_eq!(record["value"], order);
+            } else {
+                assert_eq!(record["entry"], json!(["cmd", order]));
+            }
+            for work in ["regular", "rush"] {
+                let mut desk = restore(spec, saves)?;
+                turn(&mut desk, 28, Event::Start);
+                let lookup = ask(json!({"attempt":8,"lookup":name,"via":ADA}));
+                let message = json!({"attempt":8,"unknown":name});
+                assert_eq!(
+                    turn(&mut desk, 29, lookup),
+                    (vec![Desire::Send { to: ADA, message }], None)
+                );
+                assert!(desk.waiting.is_empty());
+                let submit = ask(json!({"attempt":9,"submit":{"name":name,"work":work}}));
+                let (out, _) = turn(&mut desk, 30, submit);
+                assert!(
+                    !out.iter()
+                        .any(|d| matches!(d, Desire::Send { to: ADA, .. }))
+                );
+                assert_eq!(desk.waiting.len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    struct NoProposals;
+
+    impl Node for NoProposals {
+        fn receive(&mut self, _: &mut Context, _: &Input) -> Option<Schedule> {
+            panic!("known order reached the protocol");
+        }
+    }
+
+    #[test]
+    fn known_name_is_not_enough() -> Result<()> {
+        let name = json!({"customer":"Ada","order":1});
+        let regular = json!({"name":name,"work":"regular"});
+        let rush = json!({"name":name,"work":"rush"});
+        let ticket = json!({"order":regular,"number":1});
+        for protocol in ["paxos", "raft"] {
+            let film = format!("another-desk-{protocol}-retry");
+            let h = scenarios::header(&film)?;
+            let spec = h.nodes.iter().find(|s| s.node == ONE).unwrap();
+            let s = scenarios::capture(&film, Box::new(std::io::sink()))?;
+            let recover = s
+                .rows()
+                .iter()
+                .find(|r| r.what == "recover" && r.fields["node"] == ONE.0)
+                .unwrap();
+            let count: usize = recover.get("save_count")?;
+            let mut desk = restore(spec, &s.persistent()[&ONE][..count])?;
+            turn(&mut desk, recover.when, Event::Start);
+
+            // Isolation could hide a second proposal. Fail even on a
+            // silent call, and inspect waiters as well as effects.
+            desk.protocol = Box::new(NoProposals);
+            let cursor = desk.book.cursor;
+            for (tick, attempt, submit, message) in [
+                (57, 8, &rush, json!({"attempt":8,"conflict":rush})),
+                (58, 9, &regular, json!({"attempt":9,"ticket":ticket})),
+            ] {
+                let request = ask(json!({"attempt":attempt,"submit":submit}));
+                assert_eq!(
+                    turn(&mut desk, tick, request),
+                    (vec![Desire::Send { to: ADA, message }], None)
+                );
+                assert!(desk.waiting.is_empty());
+                assert_eq!(desk.book.cursor, cursor);
+            }
+        }
+        Ok(())
     }
 }

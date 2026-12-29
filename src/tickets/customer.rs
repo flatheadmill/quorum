@@ -8,6 +8,7 @@ use super::*;
 #[serde(untagged, deny_unknown_fields)]
 enum Prompt {
     Submit(Order),
+    Retry { retry: Name, at: NodeId },
     Lookup { lookup: Name, lookup_via: NodeId },
     Only { lookup_via: NodeId },
 }
@@ -16,6 +17,7 @@ enum Prompt {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Note {
     Asked(Submit),
+    Retrying { at: NodeId, request: Submit },
     Checking(Lookup),
     Unknown(Unknown),
     Accepted(Reply),
@@ -24,7 +26,7 @@ enum Note {
 }
 
 enum Question {
-    Submit,
+    Submit(NodeId),
     Lookup(NodeId),
 }
 
@@ -76,6 +78,18 @@ impl Customer {
         let attempt = self.next_attempt;
         let (lookup, via) = match prompt {
             Prompt::Submit(submit) => return Ok(Note::Asked(Submit { attempt, submit })),
+            Prompt::Retry { retry, at } => {
+                // Reuse the work on the pad, never the old envelope.
+                let entry = self.orders.get(&retry).ok_or("no such order to retry")?;
+                let submit = Order {
+                    name: retry,
+                    work: entry.work.clone(),
+                };
+                return Ok(Note::Retrying {
+                    at,
+                    request: Submit { attempt, submit },
+                });
+            }
             Prompt::Lookup { lookup, lookup_via } => (lookup, lookup_via),
             Prompt::Only { lookup_via } => {
                 if self.orders.len() != 1 {
@@ -98,8 +112,7 @@ impl Customer {
             .expect("unrecognized attempt")
             .question
         {
-            Question::Submit => self.desk,
-            Question::Lookup(via) => via,
+            Question::Submit(desk) | Question::Lookup(desk) => desk,
         }
     }
 
@@ -129,12 +142,23 @@ impl Customer {
         }
     }
 
+    fn wait_for(&mut self, name: &Name, question: Question) {
+        self.pending.insert(
+            self.next_attempt,
+            Waiting {
+                name: name.clone(),
+                question,
+            },
+        );
+        self.next_attempt += 1;
+    }
+
     fn remember(&mut self, note: &Note) -> Result<()> {
         match note {
             Note::Asked(ask) if ask.attempt == self.next_attempt => {
                 let name = &ask.submit.name;
                 if self.orders.contains_key(name) {
-                    return Err("only fresh submissions in this exhibit".into());
+                    return Err("use retry for an existing order".into());
                 }
                 self.orders.insert(
                     name.clone(),
@@ -143,26 +167,20 @@ impl Customer {
                         number: None,
                     },
                 );
-                self.pending.insert(
-                    ask.attempt,
-                    Waiting {
-                        name: name.clone(),
-                        question: Question::Submit,
-                    },
-                );
-                self.next_attempt += 1;
+                self.wait_for(name, Question::Submit(self.desk));
+            }
+            Note::Retrying { at, request } if request.attempt == self.next_attempt => {
+                let name = &request.submit.name;
+                let entry = self.orders.get(name).ok_or("no such order to retry")?;
+                if entry.work != request.submit.work {
+                    return Err("a retry must keep the original work".into());
+                }
+                self.wait_for(name, Question::Submit(*at));
             }
             Note::Checking(q)
                 if q.attempt == self.next_attempt && self.orders.contains_key(&q.lookup) =>
             {
-                self.pending.insert(
-                    q.attempt,
-                    Waiting {
-                        name: q.lookup.clone(),
-                        question: Question::Lookup(q.via),
-                    },
-                );
-                self.next_attempt += 1;
+                self.wait_for(&q.lookup, Question::Lookup(q.via));
             }
             Note::Unknown(u) => {
                 let Some(Waiting {
@@ -219,6 +237,7 @@ impl time::Node for Customer {
         ctx.save(&note);
         match &note {
             Note::Asked(ask) => ctx.send(self.desk, ask),
+            Note::Retrying { at, request } => ctx.send(*at, request),
             Note::Checking(q) => ctx.send(q.via, q),
             _ => (),
         }
@@ -275,6 +294,10 @@ mod tests {
             Ok(Prompt::Submit(_))
         ));
         assert!(matches!(
+            Prompt::deserialize(json!({"retry":a1,"at":1})),
+            Ok(Prompt::Retry { .. })
+        ));
+        assert!(matches!(
             Prompt::deserialize(json!({"lookup":a1,"lookup_via":4})),
             Ok(Prompt::Lookup { .. })
         ));
@@ -283,6 +306,9 @@ mod tests {
             Ok(Prompt::Only { .. })
         ));
         for bad in [
+            json!({"retry":a1}),
+            json!({"retry":a1,"at":1,"work":"rush"}),
+            json!({"retry":a1,"at":1,"lookup_via":4}),
             json!({"name":a1,"work":"regular","lookup_via":4}),
             json!({"lookup":a1,"lookup_via":4,"work":"regular"}),
             json!({"lookup_via":4,"name":a1}),
@@ -293,6 +319,29 @@ mod tests {
         ] {
             assert!(Prompt::deserialize(&bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn retry_keeps_both_return_paths() -> Result<()> {
+        let s = crate::scenarios::capture("another-desk-raft-retry", Box::new(std::io::sink()))?;
+        let notes = &s.persistent()[&NodeId(3)];
+        let zero = NodeId(0);
+        let ada = open(zero, &notes[..2])?;
+        assert_eq!(ada.route(7), zero);
+        assert_eq!(ada.route(8), NodeId(1));
+        let mut changed = notes[..2].to_vec();
+        changed[1]["retrying"]["request"]["submit"]["work"] = json!("rush");
+        assert!(open(zero, &changed).is_err());
+
+        // Hearing from One first doesn't entitle Zero to disagree.
+        let ada = open(zero, &notes[..4])?;
+        assert_eq!(ada.route(7), zero);
+        assert_eq!(ada.route(9), zero);
+        let mut late = Reply::deserialize(&notes[4]["duplicate"]).unwrap();
+        late.ticket.number = 2;
+        assert!(ada.decide(late).is_err());
+        assert!(open(zero, notes)?.pending.is_empty());
+        Ok(())
     }
 
     #[test]
