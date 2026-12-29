@@ -264,27 +264,41 @@ fn uninvited(t: &Tape) -> Result<Vec<&tape::Event>> {
         .collect())
 }
 
-// Spend each real admission exactly once. Put the refusal on the
-// winning attempt and the ticket on the refused one.
-struct Crossed(Box<dyn time::Node>);
+// Spend each real admission once. Change only the stamp or only
+// the destination. No extra or fabricated ticket.
+#[derive(Clone, Copy)]
+enum Swap {
+    Stamps,
+    Recipients,
+}
+struct Crossed {
+    desk: Box<dyn time::Node>,
+    swap: Swap,
+}
 
 impl time::Node for Crossed {
     fn receive(&mut self, ctx: &mut Context, input: &Input) -> Option<Schedule> {
         let mut out = vec![];
         let schedule = self
-            .0
+            .desk
             .receive(&mut Context::new(ctx.node_id, &mut out), input);
         for d in out {
             match d {
                 Desire::Save { record } => ctx.save(record),
                 Desire::Commit { slot, entry } => ctx.commit(slot, entry),
-                Desire::Send { to, mut message } => {
-                    if to == ADA {
-                        match message["attempt"].as_u64() {
+                Desire::Send {
+                    mut to,
+                    mut message,
+                } => {
+                    match self.swap {
+                        Swap::Stamps if to == ADA => match message["attempt"].as_u64() {
                             Some(7) => message["attempt"] = json!(8),
                             Some(8) => message["attempt"] = json!(7),
                             _ => (),
-                        }
+                        },
+                        Swap::Recipients if to == ADA => to = BOB,
+                        Swap::Recipients if to == BOB => to = ADA,
+                        _ => (),
                     }
                     ctx.send(to, message);
                 }
@@ -294,39 +308,95 @@ impl time::Node for Crossed {
     }
 }
 
+fn crossed(name: &str, swap: Swap) -> Result<Tape> {
+    let factory = move |spec: &NodeSpec, records: &[Value]| -> Result<Box<dyn time::Node>> {
+        let desk = scenarios::timed_factory(spec, records)?;
+        if spec.node == ZERO {
+            Ok(Box::new(Crossed { desk, swap }))
+        } else {
+            Ok(desk)
+        }
+    };
+    let mut h = header(name)?;
+    h.scenario = format!("crossed-{name}");
+    let mut s = run_script(
+        name,
+        Simulator::timed(h, Box::new(std::io::sink()), factory)?,
+    )?;
+    s.finalize("horizon")?;
+    let t = Tape::read(&tape::encode(s.rows()))?;
+    assert_eq!(
+        replay::timed(&t, Mode::Strict, factory)?.uncertified_answers,
+        0
+    );
+    assert!(returns(&t)?.iter().all(|r| r.question.is_some()));
+    assert_eq!(uninvited(&t)?.len(), 2);
+    Ok(t)
+}
+
 #[test]
 fn every_route_paid_for_both_answers_wrong() -> Result<()> {
     for protocol in ["paxos", "raft"] {
         let name = format!("competing-offers-{protocol}-together");
-        let factory = |spec: &NodeSpec, records: &[Value]| -> Result<Box<dyn time::Node>> {
-            let inner = scenarios::timed_factory(spec, records)?;
-            if spec.node == ZERO {
-                Ok(Box::new(Crossed(inner)))
-            } else {
-                Ok(inner)
-            }
-        };
-        let mut h = header(&name)?;
-        h.scenario = format!("crossed-{protocol}");
-        let mut s = run_script(
-            &name,
-            Simulator::timed(h, Box::new(std::io::sink()), factory)?,
-        )?;
-        s.finalize("horizon")?;
-        let t = Tape::read(&tape::encode(s.rows()))?;
-        assert_eq!(
-            replay::timed(&t, Mode::Strict, factory)?.uncertified_answers,
-            0
-        );
-        let letters = returns(&t)?;
-        assert!(letters.iter().all(|r| r.question.is_some()));
-        let bad = uninvited(&t)?;
-        assert_eq!(bad.len(), 2);
+        let t = crossed(&name, Swap::Stamps)?;
         let notes = &t.projection.persistent[&ADA];
-        for (note, send) in notes[2..4].iter().zip(bad) {
+        for (note, send) in notes[2..4].iter().zip(uninvited(&t)?) {
             assert_eq!(note["misaddressed"]["reply"], send.fields["message"]);
         }
         assert_eq!(notes[5]["accepted"]["ticket"]["number"], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn both_customers_used_seven() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        for first in ["ada", "bob"] {
+            let name = format!("two-notebooks-{protocol}-{first}-first");
+            let ordinary = capture(&name, Box::new(std::io::sink()))?;
+            let original = Tape::read(&tape::encode(ordinary.rows()))?;
+            let t = crossed(&name, Swap::Recipients)?;
+            for desk in [ZERO, ONE, TWO] {
+                assert_eq!(
+                    original.projection.persistent[&desk],
+                    t.projection.persistent[&desk]
+                );
+            }
+            let genuine = returns(&original)?;
+            assert_eq!(genuine.len(), 2);
+            for (good, bad) in genuine.iter().zip(uninvited(&t)?) {
+                assert!(good.answers_question());
+                assert_eq!(good.answer.fields["message"], bad.fields["message"]);
+                assert_eq!(bad.fields["message"]["attempt"], 7);
+                let to = bad.get::<NodeId>("to")?;
+                assert_ne!(to, good.answer.get::<NodeId>("to")?);
+                let notes = &t.projection.persistent[&to];
+                assert_eq!(notes.len(), 2);
+                assert_eq!(notes[1]["misaddressed"]["reply"], bad.fields["message"]);
+                // Could a real answer still spend that stamp? Give a rebuilt
+                // notebook the genuine dispatch from the ordinary history.
+                let spec = original
+                    .projection
+                    .header
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .find(|s| s.node == to)
+                    .unwrap();
+                let mut reader = scenarios::timed_factory(spec, notes)?;
+                let dispatch = original
+                    .rows
+                    .iter()
+                    .find(|r| r.what == "dispatch" && r.why == "message" && r.fields["to"] == to.0)
+                    .unwrap();
+                let mut out = vec![];
+                reader.receive(&mut Context::new(to, &mut out), &dispatch.timed_input()?);
+                let record = original.projection.persistent[&to][1].clone();
+                assert!(record.get("accepted").is_some());
+                assert_eq!(out, [Desire::Save { record }]);
+            }
+        }
     }
     Ok(())
 }
