@@ -93,12 +93,18 @@ A test double lets the desk send ticket one before saving the page.
 By the time Ada hears, the page is there. Look only at the final book
 and the mistake disappears.
 
-The other controls omit the claim, send a plausible but wrong number,
-or let the customer record acceptance without hearing a reply. Strict
-replay with the same faulty participants reproduces all four mistakes.
+The other controls send before saving the attempt, omit the claim,
+send a plausible but wrong number, or let the customer record
+acceptance without hearing a reply. Strict
+replay with the same faulty participants reproduces all five mistakes.
 Replay with the ordinary participants detects a divergence. A separate
 reader asks a different question: did the earlier rows justify this act?
 It checks the desk's own claims at publication, publication at send,
 and the dispatch behind Ada's decision. It knows the one order in this
 exhibit and its correct number. It neither proves consensus nor checks
 arbitrary ticket histories.
+
+Within each protocol, Zero's final Save stream is identical across
+these controls and the ordinary run. The ordinary constructor opens
+every one. Recovering a book cannot tell us whether a reply left too
+early, or even whether the desk claimed the entry it published.

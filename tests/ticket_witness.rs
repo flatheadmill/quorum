@@ -42,6 +42,7 @@ fn check(t: &Tape, raft: bool) -> std::result::Result<(), (u64, Fault)> {
     let mut claims = BTreeSet::new();
     let mut cursors = BTreeMap::<NodeId, u64>::new();
     let mut asked = false;
+    let mut submitted = false;
     let mut admitted = false;
     let mut sent = false;
     let mut delivered = None;
@@ -51,7 +52,7 @@ fn check(t: &Tape, raft: bool) -> std::result::Result<(), (u64, Fault)> {
         let line = r.seq + 1;
         if r.what == "dispatch" && r.why == "message" {
             if f["from"] == ADA.0 {
-                if !asked || f["to"] != ZERO.0 || f["message"] != ask {
+                if !submitted || f["to"] != ZERO.0 || f["message"] != ask {
                     return Err((line, Route));
                 }
                 admitted = true;
@@ -112,6 +113,12 @@ fn check(t: &Tape, raft: bool) -> std::result::Result<(), (u64, Fault)> {
                 }
                 *next += 1;
             }
+            "send" if n == ADA => {
+                if !asked || submitted || f["to"] != ZERO.0 || f["message"] != ask {
+                    return Err((line, Route));
+                }
+                submitted = true;
+            }
             "send" if f["to"] == ADA.0 => {
                 if n != ZERO || !admitted || sent {
                     return Err((line, Route));
@@ -145,6 +152,7 @@ fn check_all_three_endings() -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     Normal,
+    AskBeforeSave,
     SkipClaim,
     SendFirst,
     WrongNumber,
@@ -176,6 +184,16 @@ impl time::Node for Double {
                 _ => (),
             }
         }
+        if self.0 == AskBeforeSave
+            && ctx.node_id == ADA
+            && matches!(input.event, time::Event::Client(_))
+        {
+            assert!(matches!(
+                out.as_slice(),
+                [Desire::Save { .. }, Desire::Send { .. }]
+            ));
+            out.swap(0, 1);
+        }
         for d in out {
             match d {
                 Desire::Save { record } => ctx.save(record),
@@ -196,8 +214,10 @@ impl time::Node for Double {
 #[test]
 fn replay_can_reproduce_a_mistake() -> Result<()> {
     for (protocol, raft) in [("raft", true), ("paxos", false)] {
+        let mut saved = None;
         for (change, expected) in [
             (Normal, None),
+            (AskBeforeSave, Some(Route)),
             (SkipClaim, Some(Page)),
             (SendFirst, Some(Answer)),
             (WrongNumber, Some(Answer)),
@@ -231,7 +251,14 @@ fn replay_can_reproduce_a_mistake() -> Result<()> {
             } else {
                 assert!(ordinary.unwrap_err().contains("protocol divergence"));
             }
+            // Recovery of the final desk state can't tell these histories apart.
+            let records = &t.projection.persistent[&ZERO];
+            assert_eq!(saved.get_or_insert_with(|| records.clone()), records);
+            let header = t.projection.header.as_ref().unwrap();
+            let zero = header.nodes.iter().find(|n| n.node == ZERO).unwrap();
+            scenarios::timed_factory(zero, records)?;
             let verdict = check(&t, raft);
+
             println!("{protocol} {change:?}: strict replay passed; {verdict:?}");
             assert_eq!(verdict.err().map(|(_, reason)| reason), expected);
             let number = if change == WrongNumber { 2 } else { 1 };
