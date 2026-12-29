@@ -67,7 +67,14 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
 }
 
 fn play(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
-    let mut s = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
+    let s = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
+    run_script(name, s)
+}
+
+#[cfg(test)]
+mod stamps;
+
+fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
     for id in [ZERO, NodeId(1), NodeId(2), ADA] {
         s.spawn(id)?;
     }

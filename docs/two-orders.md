@@ -70,3 +70,18 @@ Its Save's `parent_input_id` identifies the dispatch. It consumes
 neither attempt. The notebook test checks that the true A2 reply
 and the genuine late A1 reply are both still recognizable, even
 in that order. That's a constructor test, not a fifth film.
+
+## Two stamps on the same road
+
+    cargo test --locked --offline --lib two_stamps -- --nocapture
+
+In this [live control](../src/tickets/exhibit/stamps.rs), a test
+double at Zero sends an extra copy of the original ticket just before
+the genuine one. The script stamps the copy with the number Ada will
+use for A2. Zero doesn't know that number yet. By delivery Ada does.
+
+Both letters reach Ada at 90, from the same sender on the same route
+in the same batch. She records the first as misaddressed, then
+recognizes the second as a duplicate. At 97 she accepts ticket two on
+the attempt the first letter tried to spend. Each decision points to
+its own dispatch. The double changes the sends, not the recorded tape.
