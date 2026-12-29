@@ -176,7 +176,11 @@ impl Customer {
         };
         let answers_question = match &waiting.question {
             Question::Submit { work, .. } => *work == order.work,
-            Question::Lookup(_) => matches!(reply, Answer::Ticket(_)),
+            // A lookup names no particular offer. It can discover which
+            // of Ada's offers won, not invent one she never made.
+            Question::Lookup(_) => {
+                matches!(reply, Answer::Ticket(_)) && entry.offered.contains(&order.work)
+            }
         };
         if waiting.name != order.name || !answers_question {
             return Ok(Note::Misaddressed {

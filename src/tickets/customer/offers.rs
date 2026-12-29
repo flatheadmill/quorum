@@ -84,3 +84,27 @@ fn one_name_does_not_make_the_attempts_interchangeable() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn a_lookup_can_find_either_offer_but_not_invent_a_third() -> Result<()> {
+    let s = scenarios::capture("competing-offers-paxos-together", Box::new(std::io::sink()))?;
+    let mut notes = s.persistent()[&ADA][..2].to_vec();
+    let name = json!({"customer":"Ada","order":1});
+    notes.push(json!({"checking":{"attempt":9,"lookup":name,"via":4}}));
+    let pad = open(ZERO, &notes)?;
+    let ticket =
+        |work| json!({"attempt":9,"ticket":{"number":1,"order":{"name":name,"work":work}}});
+    for work in ["regular", "rush"] {
+        let reply = Answer::deserialize(ticket(work)).unwrap();
+        assert!(matches!(pad.decide(reply)?, Note::Accepted(_)));
+    }
+    let other = ticket("never-offered");
+    let answer = Answer::deserialize(&other).unwrap();
+    let decision = pad.decide(answer)?;
+    assert!(matches!(decision, Note::Misaddressed { .. }));
+    notes.push(serde_json::to_value(decision).unwrap());
+    assert!(open(ZERO, &notes)?.pending.contains_key(&9));
+    *notes.last_mut().unwrap() = json!({"accepted":other});
+    assert!(open(ZERO, &notes).is_err());
+    Ok(())
+}
