@@ -5,7 +5,7 @@ use crate::{InputId, Simulator, scenarios, tape::Header};
 use serde_json::json;
 use std::io::Write;
 
-pub(crate) const NAMES: [&str; 20] = [
+pub(crate) const NAMES: [&str; 24] = [
     "one-order-paxos-claim",
     "one-order-paxos-held",
     "one-order-paxos-delivered",
@@ -26,6 +26,10 @@ pub(crate) const NAMES: [&str; 20] = [
     "competing-offers-paxos-apart",
     "competing-offers-raft-together",
     "competing-offers-raft-apart",
+    "two-notebooks-paxos-ada-first",
+    "two-notebooks-paxos-bob-first",
+    "two-notebooks-raft-ada-first",
+    "two-notebooks-raft-bob-first",
 ];
 
 const ZERO: NodeId = NodeId(0);
@@ -33,6 +37,7 @@ const ONE: NodeId = NodeId(1);
 const TWO: NodeId = NodeId(2);
 const ADA: NodeId = NodeId(3);
 const VIA: NodeId = NodeId(4);
+const BOB: NodeId = NodeId(5);
 
 pub(crate) fn header(name: &str) -> Result<Header> {
     let mut h = if name.contains("-paxos-") {
@@ -42,19 +47,24 @@ pub(crate) fn header(name: &str) -> Result<Header> {
     };
     h.scenario = name.into();
     let with_office = name.starts_with("come-back-") || name.starts_with("two-orders-");
+    let with_bob = name.starts_with("two-notebooks-");
     for spec in &mut h.nodes {
         spec.config = json!(desk::Config {
             customer: ADA,
+            other_customers: if with_bob { vec![BOB] } else { vec![] },
             office: (with_office && spec.node == ZERO).then_some(VIA),
             protocol: spec.clone()
         });
         spec.algorithm = DESK.into();
     }
-    h.nodes.push(NodeSpec {
-        node: ADA,
-        algorithm: CUSTOMER.into(),
-        config: json!(ZERO),
-    });
+    let customers: &[NodeId] = if with_bob { &[ADA, BOB] } else { &[ADA] };
+    for &node in customers {
+        h.nodes.push(NodeSpec {
+            node,
+            algorithm: CUSTOMER.into(),
+            config: json!(ZERO),
+        });
+    }
     if with_office {
         h.nodes.push(NodeSpec {
             node: VIA,
@@ -85,6 +95,11 @@ mod stamps;
 fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
     for id in [ZERO, ONE, TWO, ADA] {
         s.spawn(id)?;
+    }
+    if name.starts_with("two-notebooks-") {
+        s.spawn(BOB)?;
+        two_notebooks(&mut s, name.ends_with("-ada-first"))?;
+        return Ok(s);
     }
     if name.starts_with("competing-offers-") {
         competing_offers(&mut s, name.ends_with("-apart"), "regular", "rush")?;
@@ -139,6 +154,21 @@ fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
         }
     }
     Ok(s)
+}
+
+fn two_notebooks(s: &mut Simulator, hold_bob: bool) -> Result<()> {
+    let first = |who: &str| json!({"name":{"customer":who,"order":1},"work":"regular"});
+    // Bob sends first either way. His letter can reach Zero one
+    // step before Ada's or one step after. Both beat the first reply.
+    s.run(25)?;
+    if hold_bob {
+        s.partition(BOB, ZERO, 3)?;
+    }
+    s.client_message(BOB, first("Bob"))?;
+    s.run(26)?;
+    s.client_message(ADA, first("Ada"))?;
+    s.run(40)?;
+    Ok(())
 }
 
 fn restart_zero(s: &mut Simulator, held: bool) -> Result<()> {

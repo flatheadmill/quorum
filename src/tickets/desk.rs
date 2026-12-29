@@ -3,11 +3,14 @@
 use super::*;
 use crate::{Desire, paxos_time, raft_time};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub customer: NodeId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_customers: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub office: Option<NodeId>,
     pub protocol: NodeSpec,
@@ -67,12 +70,19 @@ impl Dialect {
     }
 }
 
+// The name selects the binding. Only the incoming letter tells us
+// where to send it. Two notebooks can both be waiting on attempt 7.
+struct Waiter {
+    from: NodeId,
+    ask: Submit,
+}
+
 struct Desk {
-    customer: NodeId,
+    customers: BTreeSet<NodeId>,
     office: Option<NodeId>,
     dialect: Dialect,
     protocol: Box<dyn time::Node>,
-    waiting: Vec<Submit>,
+    waiting: Vec<Waiter>,
     claims: BTreeMap<Slot, Option<Order>>,
     book: Book,
 }
@@ -84,12 +94,19 @@ pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::N
 fn restore(spec: &NodeSpec, records: &[Value]) -> Result<Desk> {
     let Config {
         customer,
+        other_customers,
         office,
         protocol,
     } = Config::deserialize(&spec.config).map_err(|e| e.to_string())?;
+    let mut customers = BTreeSet::from([customer]);
+    for other in other_customers {
+        if !customers.insert(other) {
+            return Err("repeated ticket customer".into());
+        }
+    }
     if spec.node != protocol.node
-        || customer == spec.node
-        || office.is_some_and(|via| via == customer || via == spec.node)
+        || customers.contains(&spec.node)
+        || office.is_some_and(|via| customers.contains(&via) || via == spec.node)
     {
         return Err("invalid ticket desk identity".into());
     }
@@ -116,7 +133,7 @@ fn restore(spec: &NodeSpec, records: &[Value]) -> Result<Desk> {
         _ => return Err("unsupported ticket protocol".into()),
     };
     Ok(Desk {
-        customer,
+        customers,
         office,
         dialect,
         protocol,
@@ -163,10 +180,10 @@ impl Desk {
                 // Send refusals first so the two decisions can be cut apart.
                 let (matching, refused): (Vec<_>, Vec<_>) = self
                     .waiting
-                    .extract_if(.., |ask| ask.submit.name == ticket.order.name)
-                    .partition(|ask| ask.submit == ticket.order);
-                for ask in refused.into_iter().chain(matching) {
-                    ticket.answer(ctx, self.customer, ask);
+                    .extract_if(.., |w| w.ask.submit.name == ticket.order.name)
+                    .partition(|w| w.ask.submit == ticket.order);
+                for Waiter { from, ask } in refused.into_iter().chain(matching) {
+                    ticket.answer(ctx, from, ask);
                 }
             }
         }
@@ -178,13 +195,13 @@ impl time::Node for Desk {
         let proposal;
         let input = match &input.event {
             Event::Message { from, payload }
-                if *from == self.customer || self.office == Some(*from) =>
+                if self.customers.contains(from) || self.office == Some(*from) =>
             {
                 if let Ok(q) = Lookup::deserialize(payload) {
                     self.lookup(ctx, *from, q);
                     return None;
                 }
-                assert_eq!(*from, self.customer);
+                assert!(self.customers.contains(from));
                 let ask = Submit::deserialize(payload).expect("ticket request");
                 // A published name has a final binding. Answer on this
                 // new route before registering a waiter or proposing.
@@ -196,7 +213,7 @@ impl time::Node for Desk {
                     event: self.dialect.propose(&ask.submit),
                     ..*input
                 };
-                self.waiting.push(ask);
+                self.waiting.push(Waiter { from: *from, ask });
                 &proposal
             }
             Event::Client(_) => panic!("orders must come from the customer"),
