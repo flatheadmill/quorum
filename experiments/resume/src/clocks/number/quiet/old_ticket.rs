@@ -230,29 +230,36 @@ fn two_bobs() -> Result<()> {
     Ok(())
 }
 
+fn missing_second(missing: &str, visible: &[&str]) -> Result<Simulator> {
+    let mut h = scenarios::header("P.cold.0000")?;
+    h.scenario = "who-was-first".into();
+    let mut s = Simulator::timed(h, Box::new(io::sink()), scenarios::timed_factory)?;
+    let [zero, two] = [0, 2].map(NodeId);
+    s.spawn_all()?;
+    assert!(s.run(24)?);
+    s.client_message(zero, order(false, "Ada"))?;
+    assert!(s.run(40)?);
+    s.crash(two)?;
+    s.client_message(zero, order(false, missing))?;
+    assert!(s.run(52)?);
+    s.recover(two)?;
+    assert!(s.run(56)?);
+
+    for (i, name) in visible.iter().enumerate() {
+        s.client_message(zero, order(false, name))?;
+        assert!(s.run(72 + 16 * i as u64)?);
+    }
+    Ok(s)
+}
+
 #[test]
 fn cy_gap() -> Result<()> {
     let out = out("GAPS_OUT");
     let dir = out.as_deref();
     let mut seen: Option<Vec<V>> = None;
     for (missing, expected) in [("Cy", 2), ("Bob", 3), ("Di", 4)] {
-        let mut h = scenarios::header("P.cold.0000")?;
-        h.scenario = "who-was-first".into();
-        let mut s = Simulator::timed(h, Box::new(io::sink()), scenarios::timed_factory)?;
+        let mut s = missing_second(missing, &["Bob", "Cy"])?;
         let [zero, one, two] = [0, 1, 2].map(NodeId);
-        s.spawn_all()?;
-        assert!(s.run(24)?);
-        s.client_message(zero, order(false, "Ada"))?;
-        assert!(s.run(40)?);
-        s.crash(two)?;
-        s.client_message(zero, order(false, missing))?;
-        assert!(s.run(52)?);
-        s.recover(two)?;
-        assert!(s.run(56)?);
-        s.client_message(zero, order(false, "Bob"))?;
-        assert!(s.run(72)?);
-        s.client_message(zero, order(false, "Cy"))?;
-        assert!(s.run(88)?);
         let pages = s.chosen()[&two].clone();
         assert_eq!(
             pages,
@@ -639,6 +646,52 @@ fn silent_second() -> Result<()> {
                 if keep { 7 } else { 6 }
             );
         }
+    }
+    Ok(())
+}
+
+mod retention;
+
+// One extra visible order breaks the illusion that possible answers form
+// an interval. Give the hole every visible identity, then one fresh one.
+#[test]
+fn not_three() -> Result<()> {
+    let dir = out("NOT_THREE_OUT");
+    let mut seen = None;
+    for (missing, rank) in [("Ada", 4), ("Bob", 4), ("Di", 4), ("Cy", 2), ("Eve", 5)] {
+        let s = missing_second(missing, &["Bob", "Di", "Cy"])?;
+        let t = close_film(s)?;
+        write(
+            dir.as_deref(),
+            &format!("{missing}.jsonl"),
+            &tape::encode(&t.rows),
+        );
+        let view = desk(&t);
+        let first = seen.get_or_insert_with(|| view.clone());
+        assert_eq!(first.len(), view.len());
+        for (a, b) in first.iter().zip(&view) {
+            assert_eq!(a, b);
+        }
+        let pages = &t.projection.chosen[&NodeId(2)];
+        assert_eq!(
+            pages,
+            &[
+                (Slot(0), ask("Ada", 1)),
+                (Slot(2), ask("Bob", 1)),
+                (Slot(3), ask("Di", 1)),
+                (Slot(4), ask("Cy", 1))
+            ]
+            .into()
+        );
+        for n in [NodeId(0), NodeId(1)] {
+            let book = &t.projection.chosen[&n];
+            assert_eq!(book[&Slot(1)], ask(missing, 1));
+            assert_eq!(tickets(book)[4], rank);
+        }
+        println!(
+            "Ada _ Bob Di Cy: {} identical rows at Two, hide {missing}, Cy gets {rank}",
+            view.len()
+        );
     }
     Ok(())
 }

@@ -55,6 +55,9 @@ These are observations of choices, not a working customer service.
   ticket numbers.
 * `old_zero`: an isolated leader saves an order that later loses its slot.
 
+[Three prices for remembering](PRICES.md) asks what a desk can discard
+if it still owes you an answer.
+
 Then open [The thirteenth letter](THIRTEEN.md) for `one_letter` and
 `silent_second`. A vote reaches you. Does it reach the next proposer?
 
