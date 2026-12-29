@@ -110,3 +110,33 @@ and quietly opening the wrong book are three different problems.
 
 Now give Ada [two unfinished orders](two-orders.md). Which question
 did the old letter answer?
+
+## What does silence tell Ada?
+
+Try `cargo test --test lost_letter -- --nocapture`. At 29 Zero
+sends the ticket. Kill both Zero and Ada. If the road stays open,
+the letter reaches a dead customer at 30 and drops. Close the road
+instead and the letter survives them both.
+
+Restart both at 31. Ada tries One and gets her ticket. Stop at 89.
+Every saved record at every participant agrees between the two
+runs, as does every input Ada has seen. The bench can point to the
+original letter still in one queue. Ada cannot. At 90 she finally
+hears from Zero in that run and files the answer as a duplicate.
+
+Now try `cargo test --test late_unknown`. Ada asks about a second
+order that's still on the road. At 34 the desk truthfully answers
+that it doesn't know. Watch the order in which Ada learns things:
+
+| Time | Ada's notebook |
+| --- | --- |
+| 94 | Accepted ticket two for the second order. |
+| 101 | Asked One for it again on attempt 12. |
+| 102 | Heard “unknown” on lookup 10. |
+| 103 | Heard ticket two on attempt 12. Duplicate. |
+
+The negative answer belongs to the lookup. It neither takes back
+the ticket nor answers the retry. Change just the name on lookup
+10 to the first order. Through 103 every desk result except sends
+to the customers or their forwarding office stays the same. That's
+a comparison between two questions, not between asking and silence.

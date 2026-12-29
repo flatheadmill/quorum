@@ -109,11 +109,8 @@ fn lost_or_merely_late() -> Result<()> {
                 .collect::<Vec<_>>()
         };
         assert_eq!(heard(&a), heard(&b));
-        let pending = |p: &quorum::projection::Projection| {
-            p.pending
-                .iter()
-                .any(|e| e.to == ADA && e.from == ZERO && e.send_tick == 29)
-        };
+        let pending =
+            |p: &quorum::projection::Projection| p.pending.iter().any(|e| e.message_id.0 == *id);
         assert!(!pending(&a));
         assert!(pending(&b));
         let pad = &a.persistent[&ADA];
