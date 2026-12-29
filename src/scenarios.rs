@@ -76,6 +76,7 @@ pub fn timed_factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn crate
     match spec.algorithm.as_str() {
         crate::tickets::DESK => crate::tickets::open(spec, records),
         crate::tickets::CUSTOMER => crate::tickets::customer(spec, records),
+        crate::tickets::OFFICE => crate::tickets::office(spec, records),
         "wake-custody" => crate::wake::construct(spec, records),
         "legacy-tick" => crate::bridge::construct(spec, records),
         crate::paxos_time::cases::ALGORITHM => crate::paxos_time::cases::construct(spec, records),

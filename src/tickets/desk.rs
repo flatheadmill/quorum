@@ -8,6 +8,8 @@ use serde_json::json;
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub customer: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<NodeId>,
     pub protocol: NodeSpec,
 }
 
@@ -48,6 +50,7 @@ impl Dialect {
 
 struct Desk {
     customer: NodeId,
+    office: Option<NodeId>,
     dialect: Dialect,
     protocol: Box<dyn time::Node>,
     waiting: Vec<Submit>,
@@ -56,9 +59,15 @@ struct Desk {
 }
 
 pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::Node>> {
-    let Config { customer, protocol } =
-        Config::deserialize(&spec.config).map_err(|e| e.to_string())?;
-    if spec.node != protocol.node || customer == spec.node {
+    let Config {
+        customer,
+        office,
+        protocol,
+    } = Config::deserialize(&spec.config).map_err(|e| e.to_string())?;
+    if spec.node != protocol.node
+        || customer == spec.node
+        || office.is_some_and(|via| via == customer || via == spec.node)
+    {
         return Err("invalid ticket desk identity".into());
     }
     // No copy of the world's claim index. Only fulfilled local Saves
@@ -86,6 +95,7 @@ pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::N
     };
     Ok(Box::new(Desk {
         customer,
+        office,
         dialect,
         protocol,
         book,
@@ -95,6 +105,29 @@ pub(crate) fn open(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::N
 }
 
 impl Desk {
+    // A lookup ends here. Don't wake the protocol or leave a waiter
+    // for a later publication to answer.
+    fn lookup(&self, ctx: &mut Context, from: NodeId, q: Lookup) {
+        assert_eq!(q.via, from);
+        let attempt = q.attempt;
+        match self.book.issued.get(&q.lookup) {
+            Some(ticket) => ctx.send(
+                from,
+                Reply {
+                    attempt,
+                    ticket: ticket.clone(),
+                },
+            ),
+            None => ctx.send(
+                from,
+                Unknown {
+                    attempt,
+                    unknown: q.lookup,
+                },
+            ),
+        }
+    }
+
     fn claim(&mut self, ctx: &mut Context, slot: Slot, entry: Value) {
         if slot.0 < self.book.cursor {
             return;
@@ -127,7 +160,14 @@ impl time::Node for Desk {
     fn receive(&mut self, ctx: &mut Context, input: &Input) -> Option<Schedule> {
         let proposal;
         let input = match &input.event {
-            Event::Message { from, payload } if *from == self.customer => {
+            Event::Message { from, payload }
+                if *from == self.customer || self.office == Some(*from) =>
+            {
+                if let Ok(q) = Lookup::deserialize(payload) {
+                    self.lookup(ctx, *from, q);
+                    return None;
+                }
+                assert_eq!(*from, self.customer);
                 let ask = Submit::deserialize(payload).expect("ticket request");
                 proposal = Input {
                     event: self.dialect.propose(&ask.submit),

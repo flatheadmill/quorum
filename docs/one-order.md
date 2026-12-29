@@ -72,7 +72,8 @@ also published A1 in Multi-Paxos (320, 329), but not yet in Raft.
   another turn. Only completed local Saves survive: `protocol`
   records for the protocol, `published` pages for the book. Neither
   the route nor an unpublished claim is a Save.
-* [The customer and book](../src/tickets/mod.rs) don't know which
+* [The customer](../src/tickets/customer.rs) and
+  [book](../src/tickets/mod.rs) don't know which
   protocol ran. Ada asserts that the reply matches her one attempt,
   order and work. A mismatch would fail the run, not record a
   refusal. She can't compute the right number herself.
@@ -108,3 +109,6 @@ Within each protocol, Zero's final Save stream is identical across
 these controls and the ordinary run. The ordinary constructor opens
 every one. Recovering a book cannot tell us whether a reply left too
 early, or even whether the desk claimed the entry it published.
+
+Now [come back without help](come-back.md). Which of the first two
+endings leaves Zero able to tell Ada her number after a restart?
