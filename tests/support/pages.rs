@@ -17,6 +17,22 @@ fn expected(prefix: &[&Value], order: Option<&Value>, slot: u64) -> Value {
     }
 }
 
+// Decode the claim independently. A correct-looking page cannot
+// excuse extra fields or a malformed tag on its supposed authority.
+fn valid_order(raw: &Value) -> bool {
+    let Some(order) = raw.as_object() else {
+        return false;
+    };
+    let Some(name) = raw["name"].as_object() else {
+        return false;
+    };
+    order.len() == 2
+        && raw["work"].is_string()
+        && name.len() == 2
+        && raw["name"]["customer"].is_string()
+        && raw["name"]["order"].is_u64()
+}
+
 pub fn check(t: &Tape) -> Result<(), u64> {
     let mut claims = BTreeMap::new();
     let mut cursors = BTreeMap::<NodeId, u64>::new();
@@ -36,10 +52,16 @@ pub fn check(t: &Tape) -> Result<(), u64> {
             let spec = header.nodes.iter().find(|s| s.node == desk).unwrap();
             let order = match spec.config["protocol"]["algorithm"].as_str() {
                 Some("multi-paxos-time/1") => Some(entry),
-                Some("raft-time/1") if entry == &json!(["noop"]) => None,
-                Some("raft-time/1") if entry[0] == "cmd" => Some(&entry[1]),
+                Some("raft-time/1") => match entry.as_array().map(Vec::as_slice) {
+                    Some([tag]) if tag == "noop" => None,
+                    Some([tag, order]) if tag == "cmd" => Some(order),
+                    _ => return Err(line),
+                },
                 _ => return Err(line),
             };
+            if order.is_some_and(|v| !valid_order(v)) {
+                return Err(line);
+            }
             claims.insert((desk, life, slot), order);
         }
         if r.why != "save" {

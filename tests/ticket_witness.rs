@@ -154,6 +154,7 @@ enum Change {
     Normal,
     AskBeforeSave,
     SkipClaim,
+    ExtraField,
     SendFirst,
     WrongNumber,
     InventReceipt,
@@ -206,6 +207,18 @@ impl time::Node for Double {
                 }
                 Desire::Save { record } => ctx.save(record),
                 Desire::Send { to, message } => ctx.send(to, message),
+                // Give every desk the same encoding bug so agreement alone
+                // cannot catch it. Leave the opening no-op intact.
+                Desire::Commit { slot, mut entry } if self.0 == ExtraField => {
+                    match &mut entry {
+                        Value::Array(items) if items[0] == "cmd" => items.push(json!("extra")),
+                        Value::Object(order) => {
+                            order.insert("extra".into(), json!(true));
+                        }
+                        _ => (),
+                    }
+                    ctx.commit(slot, entry);
+                }
                 Desire::Commit { slot, entry } => ctx.commit(slot, entry),
             }
         }
@@ -227,6 +240,7 @@ fn replay_can_reproduce_a_mistake() -> Result<()> {
             (Normal, None),
             (AskBeforeSave, Some(Route)),
             (SkipClaim, Some(Page)),
+            (ExtraField, Some(Claim)),
             (SendFirst, Some(Answer)),
             (WrongNumber, Some(Answer)),
             (InventReceipt, Some(Receipt)),
@@ -266,7 +280,11 @@ fn replay_can_reproduce_a_mistake() -> Result<()> {
             let zero = header.nodes.iter().find(|n| n.node == ZERO).unwrap();
             scenarios::timed_factory(zero, records)?;
             let verdict = check(&t, raft);
-            assert_eq!(pages::check(&t).is_err(), change == SkipClaim);
+            if change == ExtraField {
+                assert_eq!(pages::check(&t), Err(verdict.as_ref().unwrap_err().0));
+            } else {
+                assert_eq!(pages::check(&t).is_err(), change == SkipClaim);
+            }
 
             println!("{protocol} {change:?}: strict replay passed; {verdict:?}");
             assert_eq!(verdict.err().map(|(_, reason)| reason), expected);

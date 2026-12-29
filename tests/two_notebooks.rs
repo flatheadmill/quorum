@@ -1,4 +1,6 @@
 //! Independent attempts, one book.
+#[path = "support/pages.rs"]
+mod pages;
 use quorum::{
     NodeId, Result, Simulator,
     projection::Tape,
@@ -21,6 +23,7 @@ fn order(who: &str, work: &str) -> Value {
 
 fn read(s: &Simulator) -> Result<Tape> {
     let t = Tape::read(&tape::encode(s.rows()))?;
+    assert_eq!(pages::check(&t), Ok(()));
     assert!(t.projection.finalized);
     assert_eq!(
         replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
