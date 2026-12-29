@@ -15,6 +15,7 @@ pub mod replacement_raft;
 pub mod replay;
 pub mod scenarios;
 pub mod tape;
+mod tickets;
 pub mod time;
 pub mod timed_paxos_account;
 pub mod vote;

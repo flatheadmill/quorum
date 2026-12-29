@@ -32,6 +32,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
         "wake-cuts",
     ]
     .into_iter()
+    .chain(crate::tickets::exhibit::NAMES)
     .chain(crate::progress::NAMES)
     .chain(crate::raft_time::names())
     .chain(crate::paxos_time::cases::names())
@@ -73,6 +74,8 @@ pub fn factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn Node>> {
 }
 pub fn timed_factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn crate::time::Node>> {
     match spec.algorithm.as_str() {
+        crate::tickets::DESK => crate::tickets::open(spec, records),
+        crate::tickets::CUSTOMER => crate::tickets::customer(spec, records),
         "wake-custody" => crate::wake::construct(spec, records),
         "legacy-tick" => crate::bridge::construct(spec, records),
         crate::paxos_time::cases::ALGORITHM => crate::paxos_time::cases::construct(spec, records),
@@ -82,6 +85,9 @@ pub fn timed_factory(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn crate
     }
 }
 pub fn header(scenario: &str) -> Result<Header> {
+    if crate::tickets::exhibit::NAMES.contains(&scenario) {
+        return crate::tickets::exhibit::header(scenario);
+    }
     if scenario.starts_with("P.") {
         return crate::paxos_time::cases::header(scenario);
     }
@@ -210,6 +216,9 @@ pub fn header(scenario: &str) -> Result<Header> {
     Ok(header)
 }
 pub fn capture(scenario: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    if crate::tickets::exhibit::NAMES.contains(&scenario) {
+        return crate::tickets::exhibit::capture(scenario, output);
+    }
     if scenario.starts_with("P.") {
         return crate::paxos_time::cases::capture(scenario, output);
     }
