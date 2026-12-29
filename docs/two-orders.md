@@ -88,3 +88,20 @@ in the same batch. She records the first as misaddressed, then
 recognizes the second as a duplicate. At 97 she accepts ticket two on
 the attempt the first letter tried to spend. Each decision points to
 its own dispatch. The double changes the sends, not the recorded tape.
+
+## A letter from a dead desk
+
+    cargo test --locked --offline --lib old_letters -- --nocapture
+
+An old letter can arrive after Zero dies. Can a new Zero *send* that
+letter? In the claim cut of Come Back the first Zero never answered
+attempt 7. Its replacement eventually publishes the right ticket. A
+test double gives it the old return address and stamp. Ada accepts it.
+Even strict replay with that double agrees.
+
+Look at the sends on the tape. Which Zero heard attempt 7? Only the
+first. The ticket book survives replacement; the list of people
+waiting at the desk does not. The check pairs each reply with a
+request dispatched to that life of that desk, on that path, with
+that stamp. It doesn't ask whether the sender is still alive when
+the letter arrives.
