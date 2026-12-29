@@ -267,6 +267,72 @@ mod tests {
     }
 
     #[test]
+    fn the_name_is_not_a_return_address() -> Result<()> {
+        const BOB: NodeId = NodeId(5);
+        let name = json!({"customer":"Ada","order":1});
+        let regular = json!({"name":name,"work":"regular"});
+        let rush = json!({"name":name,"work":"rush"});
+        let ticket = json!({"number":1,"order":regular});
+        for protocol in ["paxos", "raft"] {
+            let h = scenarios::header(&format!("two-notebooks-{protocol}-bob-first"))?;
+            let spec = h.nodes.iter().find(|s| s.node == ONE).unwrap();
+            for attempt in [7, 107] {
+                // Both letters say Ada. Only the incoming path can
+                // tell the desk whom to refuse when regular wins.
+                let mut desk = restore(spec, &[])?;
+                turn(&mut desk, 0, Event::Start);
+                turn(
+                    &mut desk,
+                    1,
+                    Event::Message {
+                        from: BOB,
+                        payload: json!({"attempt":attempt,"submit":rush}),
+                    },
+                );
+                turn(&mut desk, 2, ask(json!({"attempt":7,"submit":regular})));
+                let entry = if protocol == "raft" {
+                    json!(["cmd", regular])
+                } else {
+                    regular.clone()
+                };
+                let mut out = vec![];
+                desk.claim(&mut Context::new(ONE, &mut out), Slot(0), entry);
+                assert!(desk.waiting.is_empty());
+                assert_eq!(
+                    out,
+                    [
+                        Desire::Save {
+                            record: json!({"published":{"slot":0,"ticket":ticket}})
+                        },
+                        Desire::Send {
+                            to: BOB,
+                            message: json!({"attempt":attempt,"conflict":rush})
+                        },
+                        Desire::Send {
+                            to: ADA,
+                            message: json!({"attempt":7,"ticket":ticket})
+                        },
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_customer_roads() -> Result<()> {
+        let h = scenarios::header("two-notebooks-paxos-ada-first")?;
+        let mut spec = h.nodes.into_iter().find(|s| s.node == ONE).unwrap();
+        spec.config["office"] = json!(4);
+        restore(&spec, &[])?;
+        for other in [ONE, ADA, NodeId(4)] {
+            spec.config["other_customers"] = json!([other]);
+            assert!(restore(&spec, &[]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_vote_is_not_a_binding() -> Result<()> {
         let name = json!({"customer":"Ada","order":1});
         for protocol in ["paxos", "raft"] {

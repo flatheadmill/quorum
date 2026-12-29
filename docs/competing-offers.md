@@ -90,3 +90,6 @@ A3 to One. She gets three at 90 in both films.
 * The [integration test](../tests/competing_offers.rs) checks the
   pages on all three desks before A2, then on the surviving desks
   before A3. It also tries to open inconsistent losing pages.
+
+What if the next order comes from Bob, and his notebook also
+starts at attempt 7? See [Two notebooks](two-notebooks.md).
