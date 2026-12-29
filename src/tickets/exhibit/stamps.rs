@@ -126,10 +126,12 @@ fn two_stamps() -> Result<()> {
 
 // The same desk number can name two different lives. A dispatched request
 // licenses one return on that path in that life. Pending mail survives;
-// this check is at send, not arrival. One customer in these exhibits.
-fn uninvited(t: &Tape) -> Result<Vec<&tape::Event>> {
-    let mut admitted = std::collections::BTreeSet::new();
-    let mut bad = vec![];
+// this check is at send, not arrival. Two listeners can both use stamp 7.
+fn returns(t: &Tape) -> Result<Vec<Letter<'_>>> {
+    let mut admitted = BTreeMap::new();
+    let mut letters = vec![];
+    let nodes = &t.projection.header.as_ref().unwrap().nodes;
+    let is_desk = |id| nodes.iter().any(|s| s.node == id && s.algorithm == DESK);
     for r in &t.rows {
         let f = &r.fields;
         let path = match (r.what.as_str(), r.why.as_str()) {
@@ -137,7 +139,7 @@ fn uninvited(t: &Tape) -> Result<Vec<&tape::Event>> {
             ("result", "send") if f["outcome"] == "fulfilled" => (r.get("node")?, r.get("to")?),
             _ => continue,
         };
-        if !matches!(path.0, NodeId(0..=2)) || !matches!(path.1, ADA | VIA) {
+        if !is_desk(path.0) || is_desk(path.1) {
             continue;
         }
         let key = (
@@ -146,12 +148,15 @@ fn uninvited(t: &Tape) -> Result<Vec<&tape::Event>> {
             f["message"]["attempt"].as_u64().unwrap(),
         );
         if r.what == "dispatch" {
-            assert!(admitted.insert(key));
-        } else if !admitted.remove(&key) {
-            bad.push(r);
+            assert!(admitted.insert(key, r).is_none());
+        } else {
+            letters.push(Letter {
+                question: admitted.remove(&key),
+                answer: r,
+            });
         }
     }
-    Ok(bad)
+    Ok(letters)
 }
 
 #[test]
@@ -225,4 +230,103 @@ impl time::Node for BorrowPath {
         }
         schedule
     }
+}
+
+struct Letter<'a> {
+    question: Option<&'a tape::Event>,
+    answer: &'a tape::Event,
+}
+
+impl Letter<'_> {
+    // Check correspondence, not the truth of a ticket number. A lookup
+    // asks for a name. A submission asks about particular work as well.
+    fn answers_question(&self) -> bool {
+        let Some(dispatch) = self.question else {
+            return false;
+        };
+        let ask = &dispatch.fields["message"];
+        let reply = &self.answer.fields["message"];
+        if let Some(order) = ask.get("submit") {
+            reply.pointer("/ticket/order") == Some(order) || reply.get("conflict") == Some(order)
+        } else if let Some(name) = ask.get("lookup") {
+            reply.pointer("/ticket/order/name") == Some(name) || reply.get("unknown") == Some(name)
+        } else {
+            panic!("unexpected question on a customer road")
+        }
+    }
+}
+
+fn uninvited(t: &Tape) -> Result<Vec<&tape::Event>> {
+    Ok(returns(t)?
+        .into_iter()
+        .filter(|letter| !letter.answers_question())
+        .map(|letter| letter.answer)
+        .collect())
+}
+
+// Spend each real admission exactly once. Put the refusal on the
+// winning attempt and the ticket on the refused one.
+struct Crossed(Box<dyn time::Node>);
+
+impl time::Node for Crossed {
+    fn receive(&mut self, ctx: &mut Context, input: &Input) -> Option<Schedule> {
+        let mut out = vec![];
+        let schedule = self
+            .0
+            .receive(&mut Context::new(ctx.node_id, &mut out), input);
+        for d in out {
+            match d {
+                Desire::Save { record } => ctx.save(record),
+                Desire::Commit { slot, entry } => ctx.commit(slot, entry),
+                Desire::Send { to, mut message } => {
+                    if to == ADA {
+                        match message["attempt"].as_u64() {
+                            Some(7) => message["attempt"] = json!(8),
+                            Some(8) => message["attempt"] = json!(7),
+                            _ => (),
+                        }
+                    }
+                    ctx.send(to, message);
+                }
+            }
+        }
+        schedule
+    }
+}
+
+#[test]
+fn every_route_paid_for_both_answers_wrong() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let name = format!("competing-offers-{protocol}-together");
+        let factory = |spec: &NodeSpec, records: &[Value]| -> Result<Box<dyn time::Node>> {
+            let inner = scenarios::timed_factory(spec, records)?;
+            if spec.node == ZERO {
+                Ok(Box::new(Crossed(inner)))
+            } else {
+                Ok(inner)
+            }
+        };
+        let mut h = header(&name)?;
+        h.scenario = format!("crossed-{protocol}");
+        let mut s = run_script(
+            &name,
+            Simulator::timed(h, Box::new(std::io::sink()), factory)?,
+        )?;
+        s.finalize("horizon")?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        assert_eq!(
+            replay::timed(&t, Mode::Strict, factory)?.uncertified_answers,
+            0
+        );
+        let letters = returns(&t)?;
+        assert!(letters.iter().all(|r| r.question.is_some()));
+        let bad = uninvited(&t)?;
+        assert_eq!(bad.len(), 2);
+        let notes = &t.projection.persistent[&ADA];
+        for (note, send) in notes[2..4].iter().zip(bad) {
+            assert_eq!(note["misaddressed"]["reply"], send.fields["message"]);
+        }
+        assert_eq!(notes[5]["accepted"]["ticket"]["number"], 2);
+    }
+    Ok(())
 }
