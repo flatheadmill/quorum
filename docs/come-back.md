@@ -85,3 +85,25 @@ The script prompts Ada to ask again at 54, after both repairs.
 At 58 she accepts ticket 1 on
 attempt 9 (line 653 in Multi-Paxos, 634 in Raft). The published
 page preceded the question. The question didn't repair the book.
+
+## The wrong desk can open for business
+
+    cargo test --locked --offline --test come_back a_readable -- --nocapture
+
+Keep both tapes intact. In a test factory, open Zero on the other
+film's records when replay requests recovery. The two lists match
+exactly except for one last page. Both are valid, so construction
+succeeds. Even the Start answer agrees. The first divergence comes
+at the close of the lookup, before the reply can leave:
+
+| Borrowed or omitted page | Multi-Paxos | Raft |
+| --- | --- | --- |
+| Add the page to claim | 336 | 354 |
+| Take the page from held | 367 | 359 |
+
+The constructor is entitled to neither substitution. This tests how
+we'd notice one, not a failure of ordinary recovery. A separate reader
+checks Zero's own history at each lookup reply. It keeps completed
+pages across the crash but throws away unpublished claims and the
+old return path. Recovering from a bad record, lacking a local answer
+and quietly opening the wrong book are three different problems.

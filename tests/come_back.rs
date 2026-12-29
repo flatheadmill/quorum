@@ -175,3 +175,160 @@ fn unreadable_is_not_unknown() -> Result<()> {
     }
     Ok(())
 }
+
+// This referee knows the one order, not the desk implementation. A live
+// claim justifies a new page. Only completed pages cross the restart.
+// In particular the projection's final chosen map answers neither question.
+fn check_zero(t: &Tape, raft: bool) -> Result<()> {
+    let name = json!({"customer":"Ada","order":1});
+    let order = json!({"name":name,"work":"regular"});
+    let ticket = json!({"order":order,"number":1});
+    let command_slot = u64::from(raft);
+    let mut claims = std::collections::BTreeSet::new();
+    let mut cursor = 0;
+    let mut route = None;
+    let mut returns = 0;
+    for row in &t.rows {
+        let f = &row.fields;
+        let line = row.seq + 1;
+        if row.what == "dispatch"
+            && row.why == "message"
+            && f["to"] == ZERO.0
+            && f["from"] == OFFICE.0
+        {
+            let attempt = f["message"]["attempt"].as_u64().unwrap();
+            assert_eq!(
+                f["message"],
+                json!({"lookup":name,"via":OFFICE,"attempt":attempt})
+            );
+            assert!(
+                route
+                    .replace((row.get::<quorum::InputId>("input_id")?, attempt))
+                    .is_none()
+            );
+        }
+        if row.what == "crash" && f["node"] == ZERO.0 {
+            claims.clear();
+            route = None;
+        }
+        if row.what != "result" || f["node"] != ZERO.0 || f["outcome"] != "fulfilled" {
+            continue;
+        }
+        match row.why.as_str() {
+            "commit" => {
+                let slot = f["slot"].as_u64().unwrap();
+                let entry = if slot == command_slot {
+                    if raft {
+                        json!(["cmd", order])
+                    } else {
+                        order.clone()
+                    }
+                } else {
+                    assert!(raft && matches!(slot, 0 | 2));
+                    json!(["noop"])
+                };
+                assert_eq!(f["entry"], entry);
+                claims.insert(slot);
+            }
+            "save" if f["record"].get("published").is_some() => {
+                assert!(
+                    claims.remove(&cursor),
+                    "line {line}: page without a claim in this life"
+                );
+                let value = if cursor == command_slot {
+                    &ticket
+                } else {
+                    &Value::Null
+                };
+                assert_eq!(
+                    f["record"],
+                    json!({"published":{"slot":cursor,"ticket":value}})
+                );
+                cursor += 1;
+            }
+            "send" if f["to"] == OFFICE.0 => {
+                let (input, attempt) = route.take().expect("lookup in this life");
+                assert_eq!(f["parent_input_id"], input.0);
+                let expected = if cursor > command_slot {
+                    json!({"attempt":attempt,"ticket":ticket})
+                } else {
+                    json!({"attempt":attempt,"unknown":name})
+                };
+                assert_eq!(
+                    f["message"], expected,
+                    "line {line}: not the local book at send"
+                );
+                returns += 1;
+            }
+            "send" if f["to"] == ADA.0 => assert_eq!(f["incarnation"], 0, "revived an old route"),
+            _ => (),
+        }
+    }
+    assert!(route.is_none());
+    assert!(returns > 0);
+    Ok(())
+}
+
+// Don't edit the tape. Give the constructor the neighbouring film's
+// valid records instead. Even Start must replay; only the lookup exposes
+// the missing (or borrowed) page.
+#[test]
+fn a_readable_book_can_be_the_wrong_book() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let claim = film(&format!("come-back-{protocol}-claim"))?;
+        let held = film(&format!("come-back-{protocol}-held"))?;
+        for (actual, other) in [(&claim, &held), (&held, &claim)] {
+            check_zero(actual, protocol == "raft")?;
+            let before = |t: &Tape| {
+                let end = t.rows.iter().position(|r| r.what == "recover").unwrap();
+                quorum::projection::Projection::from_rows(&t.rows[..end])
+                    .unwrap()
+                    .persistent
+                    .remove(&ZERO)
+                    .unwrap()
+            };
+            let original = before(actual);
+            let replacement = before(other);
+            let n = original.len().min(replacement.len());
+            assert_eq!(original.len().abs_diff(replacement.len()), 1);
+            assert_eq!(original[..n], replacement[..n]);
+            let lookup = actual
+                .rows
+                .iter()
+                .find(|r| {
+                    r.what == "dispatch"
+                        && r.why == "message"
+                        && r.fields["from"] == OFFICE.0
+                        && r.fields["to"] == ZERO.0
+                })
+                .unwrap();
+            let id: quorum::InputId = lookup.get("input_id")?;
+            let close = actual
+                .rows
+                .iter()
+                .find(|r| r.what == "close" && r.fields["input_id"] == id.0)
+                .unwrap();
+            let error = replay::timed(actual, Mode::Strict, |spec, records| {
+                if spec.node == ZERO && !records.is_empty() {
+                    assert_eq!(records, original);
+                    scenarios::timed_factory(spec, &replacement)
+                } else {
+                    scenarios::timed_factory(spec, records)
+                }
+            })
+            .unwrap_err();
+            let expected = format!(
+                "line {}: protocol divergence at input {}, desire 0:",
+                close.seq + 1,
+                id.0
+            );
+            assert!(error.starts_with(&expected), "{error}");
+            println!(
+                "{protocol} {} -> {} Saves: {error}",
+                original.len(),
+                replacement.len()
+            );
+        }
+    }
+    Ok(())
+}
