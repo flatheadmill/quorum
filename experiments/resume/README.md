@@ -42,7 +42,24 @@ Two questions can use the very same film. The messenger and stubs
 quartets coincide; the original second copy is the Raft desk's
 `raft-1-false`. Don't count captures as independent runs.
 
+## Ask at an isolated desk
+
+In the recorded-time ticket experiments, run
+`cargo test --locked --offline old_ticket -- --nocapture` here.
+These are observations of choices, not a working customer service.
+
+* `old_ticket`: ask for two old numbers. The same desk knows only one.
+* `two_bobs`: three requests get no immediate action. What happens
+  when contact returns? What if the desk restarted first?
+* `cy_gap`: Cy is in the book. One missing page leaves three possible
+  ticket numbers.
+* `old_zero`: an isolated leader saves an order that later loses its slot.
+
+Then open [The thirteenth letter](THIRTEEN.md) for `one_letter` and
+`silent_second`. A vote reaches you. Does it reach the next proposer?
+
 ## The experiment
+
 
 ```sh
 cargo test --locked --offline
