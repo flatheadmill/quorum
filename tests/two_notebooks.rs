@@ -2,7 +2,7 @@
 #[path = "support/pages.rs"]
 mod pages;
 use quorum::{
-    NodeId, Result, Simulator,
+    Desire, Incarnation, NodeId, Result, Simulator,
     projection::Tape,
     replay::{self, Mode},
     scenarios, tape,
@@ -247,13 +247,20 @@ fn the_next_number_is_bobs() -> Result<()> {
         let before = pages(&s.persistent()[&ONE]);
         s.client_message(BOB, json!({"offer":bob,"at":ONE}))?;
         s.run(100)?;
+        // A page that issued no number and a later customer must not
+        // change the binding One recovers for Ada.
+        s.crash(ONE)?;
+        s.partition(TWO, ONE, 10)?;
+        s.recover(ONE)?;
+        s.client_message(ADA, json!({"retry":regular,"at":ONE}))?;
+        s.run(102)?;
         s.finalize("horizon")?;
         let t = read(&s)?;
         let one = json!({"number":1,"order":regular});
         let two = json!({"number":2,"order":bob});
         let ada = &t.projection.persistent[&ADA];
         assert_eq!(
-            ada[2..],
+            ada[2..4],
             [
                 json!({"refused":{"attempt":7,"conflict":rush}}),
                 json!({"accepted":{"attempt":8,"ticket":one}}),
@@ -265,6 +272,40 @@ fn the_next_number_is_bobs() -> Result<()> {
                 json!({"offered":{"at":ONE,"request":{"attempt":7,"submit":bob}}}),
                 json!({"accepted":{"attempt":7,"ticket":two}}),
             ]
+        );
+        let retry = json!({"attempt":9,"submit":regular});
+        let answer = json!({"attempt":9,"ticket":one});
+        assert_eq!(
+            ada[4..],
+            [
+                json!({"retrying":{"at":ONE,"request":retry}}),
+                json!({"duplicate":answer})
+            ]
+        );
+        let p = &t.projection;
+        let turns: Vec<_> = p
+            .timed_inputs
+            .values()
+            .filter(|i| i.to == ONE && p.answers[&i.input_id].incarnation == Incarnation(1))
+            .collect();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[0].event, Event::Start);
+        assert_eq!(
+            turns[1].event,
+            Event::Message {
+                from: ADA,
+                payload: retry
+            }
+        );
+        let turn = &p.answers[&turns[1].input_id];
+        assert_eq!(turn.schedule, None);
+        assert_eq!(turn.desires.len(), 1);
+        assert_eq!(
+            turn.desires[0].1,
+            Desire::Send {
+                to: ADA,
+                message: answer
+            }
         );
         let prior = if protocol == "paxos" {
             vec![

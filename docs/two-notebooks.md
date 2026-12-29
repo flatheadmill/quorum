@@ -78,3 +78,14 @@ so Ada gets One's refusal first. She still gets ticket one.
 After Zero dies, One publishes a losing page in Multi-Paxos or
 a no-op in Raft **before** Bob asks. Bob brings the very work
 refused on Ada's 7, now under B1 on his own 7. He gets two.
+
+Now restart One. Zero is dead. Hold back messages **from** Two,
+including a Raft acknowledgement already on the road. One wakes,
+hears Ada ask for regular A1 on attempt 9, and replies with one.
+Those are its only two turns. Bob has the most recent ticket, but
+Ada hasn't lost her place.
+
+Try the opposite mistake in `one_order_in_two_slots`. Here the
+book really does say A1, B1, A1, B2. Read the ticket numbers down
+those four pages: 1, 2, 1, 3. Counting pages to issue the next
+number would give Bob four.
