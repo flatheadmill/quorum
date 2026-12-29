@@ -33,3 +33,18 @@ learning slot 0 lets it publish **both** pages. When Two restarts,
 it has lost the pending decision for slot 1. Learning slot 0 buys
 just the first page. Another message in the same tick buys the
 second. Its two votes survived either way.
+
+## The indispensable voter
+
+Try keeping Zero healthy but taking One down at 40. Now every
+new decision needs Two's vote. Give Zero thirty more orders.
+
+Ada collects tickets 1 through 32. Two has voted for all 32
+orders under the same ballot, learned 31 decisions and published
+**zero** pages. It still answers Unknown for the second order.
+
+In the [timed proposer](../src/paxos_time/policy.rs), a majority
+removes the slot from the retry list. Chosen goes out once.
+Heartbeats carry a ballot, not a position in the book. New work
+doesn't put that old slot back on the list. The missing page
+is a learner catch-up problem, not a shortage of votes.

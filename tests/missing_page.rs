@@ -21,7 +21,7 @@ enum Restart {
     Both,
 }
 
-fn run(restart: Restart) -> Result<Tape> {
+fn opening(restart: Restart) -> Result<Simulator> {
     let mut h = scenarios::header("come-back-paxos-held")?;
     h.scenario = format!("missing-page-{restart:?}");
     // Route both lookups through the office to Two, not Zero.
@@ -57,9 +57,14 @@ fn run(restart: Restart) -> Result<Tape> {
         s.crash(ZERO)?;
         s.recover(ZERO)?;
     }
-    s.run(90)?;
+    Ok(s)
+}
+
+fn finish(mut s: Simulator, when: u64) -> Result<Tape> {
+    let lookup = json!({"lookup":{"customer":"Ada","order":2},"lookup_via":VIA});
+    s.run(when)?;
     s.client_message(ADA, &lookup)?;
-    s.run(95)?;
+    s.run(when + 5)?;
     s.finalize("horizon")?;
     let t = Tape::read(&tape::encode(s.rows()))?;
     assert_eq!(
@@ -77,7 +82,7 @@ fn missing_page() -> Result<()> {
         Restart::Leader,
         Restart::Both,
     ] {
-        let t = run(restart)?;
+        let t = finish(opening(restart)?, 90)?;
         assert!(t.rows.iter().any(|r| r.what == "drop"
             && r.fields["to"] == TWO.0
             && r.fields["reason"] == "crashed_recipient"
@@ -151,5 +156,49 @@ fn missing_page() -> Result<()> {
         };
         assert_eq!(pages, [(54, fill), (54, second)]);
     }
+    Ok(())
+}
+
+// Take One away. Zero needs Two on every subsequent order.
+#[test]
+fn the_indispensable_voter() -> Result<()> {
+    let mut s = opening(Restart::Neither)?;
+    s.crash(NodeId(1))?;
+    for n in 3..=32 {
+        s.client_message(
+            ADA,
+            json!({"name":{"customer":"Ada","order":n},"work":"regular"}),
+        )?;
+        s.run(s.tick() + 5)?;
+    }
+    let t = finish(s, 200)?;
+    let pad = &t.projection.persistent[&ADA];
+    let numbers: Vec<_> = pad
+        .iter()
+        .filter_map(|n| n.pointer("/accepted/ticket/number")?.as_u64())
+        .collect();
+    assert_eq!(numbers, (1..=32).collect::<Vec<_>>());
+    let mut votes = vec![];
+    let mut claims = vec![];
+    for r in &t.rows {
+        if r.what != "result" || r.fields["node"] != TWO.0 {
+            continue;
+        }
+        if r.why == "commit" {
+            claims.push(r.get::<u64>("slot")?);
+        }
+        if r.why == "save" {
+            let record = &r.fields["record"];
+            assert!(record.get("published").is_none());
+            let vote = &record["protocol"];
+            if vote["record"] == "accepted" {
+                assert_eq!(vote["ballot"], json!([1, 0]));
+                votes.push(vote["slot"].as_u64().unwrap());
+            }
+        }
+    }
+    assert_eq!(votes, (0..32).collect::<Vec<_>>());
+    assert_eq!(claims, (1..32).collect::<Vec<_>>());
+    assert_eq!(pad.last().unwrap()["unknown"]["unknown"]["order"], 2);
     Ok(())
 }
