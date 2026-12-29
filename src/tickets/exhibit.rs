@@ -5,7 +5,7 @@ use crate::{InputId, Simulator, scenarios, tape::Header};
 use serde_json::json;
 use std::io::Write;
 
-pub(crate) const NAMES: [&str; 16] = [
+pub(crate) const NAMES: [&str; 20] = [
     "one-order-paxos-claim",
     "one-order-paxos-held",
     "one-order-paxos-delivered",
@@ -22,6 +22,10 @@ pub(crate) const NAMES: [&str; 16] = [
     "two-orders-raft-serial",
     "another-desk-paxos-retry",
     "another-desk-raft-retry",
+    "competing-offers-paxos-together",
+    "competing-offers-paxos-apart",
+    "competing-offers-raft-together",
+    "competing-offers-raft-apart",
 ];
 
 const ZERO: NodeId = NodeId(0);
@@ -81,6 +85,10 @@ mod stamps;
 fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
     for id in [ZERO, ONE, TWO, ADA] {
         s.spawn(id)?;
+    }
+    if name.starts_with("competing-offers-") {
+        competing_offers(&mut s, name.ends_with("-apart"), "regular", "rush")?;
+        return Ok(s);
     }
     s.run(26)?;
     // The order reaches Zero at 27. Let One supply the deciding vote;
@@ -206,6 +214,68 @@ fn another_desk(s: &mut Simulator) -> Result<()> {
         json!({"name":{"customer":"Ada","order":2},"work":"regular"}),
     )?;
     s.run(100)?;
+    Ok(())
+}
+
+fn competing_offers(s: &mut Simulator, apart: bool, first: &str, second: &str) -> Result<()> {
+    let offer = |work: &str, at: NodeId| json!({"offer":{"name":{"customer":"Ada","order":1},"work":work},"at":at});
+    if apart {
+        // One sees this offer before Zero sees either one.
+        s.run(25)?;
+        s.client_message(ADA, offer(second, ONE))?;
+    }
+    s.run(26)?;
+    s.client_message(ADA, offer(first, ZERO))?;
+    if !apart {
+        s.client_message(ADA, offer(second, ZERO))?;
+    }
+
+    // Give both answers time to arrive before asking for the very
+    // work that was refused, this time under a different name.
+    s.run(36)?;
+    s.client_message(
+        ADA,
+        json!({"name":{"customer":"Ada","order":2},"work":second}),
+    )?;
+    s.run(46)?;
+    if apart {
+        // Let One lead. Did its protocol keep the refused offer?
+        // Don't let the next question supply a missing step.
+        s.crash(ZERO)?;
+        s.run(86)?;
+        s.client_message(
+            ADA,
+            json!({"offer":{"name":{"customer":"Ada","order":3},"work":first},"at":ONE}),
+        )?;
+        s.run(100)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn work_has_no_priority() -> Result<()> {
+    // Run both scripts again with the work labels exchanged. The swap
+    // must account for every differing byte, even in the protocol mail.
+    for name in NAMES.iter().filter(|n| n.starts_with("competing-offers-")) {
+        let original = capture(name, Box::new(std::io::sink()))?;
+        let mut swapped = Simulator::timed(
+            header(name)?,
+            Box::new(std::io::sink()),
+            scenarios::timed_factory,
+        )?;
+        swapped.spawn_all()?;
+        competing_offers(&mut swapped, name.ends_with("-apart"), "rush", "regular")?;
+        swapped.finalize("horizon")?;
+        assert_eq!(swapped.rows().len(), original.rows().len());
+        for (a, b) in original.rows().iter().zip(swapped.rows()) {
+            let expected = serde_json::to_string(a)
+                .unwrap()
+                .replace("\"rush\"", "\"TEMP\"")
+                .replace("\"regular\"", "\"rush\"")
+                .replace("\"TEMP\"", "\"regular\"");
+            assert_eq!(serde_json::to_string(b).unwrap(), expected, "{name}");
+        }
+    }
     Ok(())
 }
 

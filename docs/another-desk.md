@@ -80,5 +80,6 @@ acceptance (line 260) or a log entry (261), but no ticket page.
 In `a_vote_is_not_a_binding` a [lookup](come-back.md) gets Unknown
 and leaves no waiter. A submission, regular or rush, leaves a
 waiter but gets neither a ticket nor a refusal on that turn.
-The probe stops there. It doesn't predict progress, and competing
-work in the ordered book is still unsupported.
+The probe stops there. It doesn't predict progress. Now give Ada
+[two competing offers](competing-offers.md) before any desk knows
+which one wins.

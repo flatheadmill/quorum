@@ -1,6 +1,7 @@
 //! A ticket settles an order. A reply also closes one attempt, which
 //! need not be the latest attempt for that order.
 use super::*;
+use std::collections::BTreeSet;
 
 // Parse the whole prompt before looking at Ada's notebook. The first
 // exhibits used the short form when there was only one name to ask about.
@@ -8,25 +9,46 @@ use super::*;
 #[serde(untagged, deny_unknown_fields)]
 enum Prompt {
     Submit(Order),
+    Offer { offer: Order, at: NodeId },
     Retry { retry: Name, at: NodeId },
+    RetryWork { retry: Order, at: NodeId },
     Lookup { lookup: Name, lookup_via: NodeId },
     Only { lookup_via: NodeId },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Answer {
+    Ticket(Reply),
+    Refusal(Conflict),
+}
+
+impl Answer {
+    fn attempt(&self) -> u64 {
+        match self {
+            Self::Ticket(r) => r.attempt,
+            Self::Refusal(c) => c.attempt,
+        }
+    }
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Note {
     Asked(Submit),
+    Offered { at: NodeId, request: Submit },
     Retrying { at: NodeId, request: Submit },
     Checking(Lookup),
     Unknown(Unknown),
     Accepted(Reply),
     Duplicate(Reply),
-    Misaddressed { expected: Name, reply: Reply },
+    Refused(Conflict),
+    RepeatedRefusal(Conflict),
+    Misaddressed { expected: Name, reply: Answer },
 }
 
 enum Question {
-    Submit(NodeId),
+    Submit { desk: NodeId, work: String },
     Lookup(NodeId),
 }
 
@@ -35,9 +57,11 @@ struct Waiting {
     question: Question,
 }
 
+#[derive(Default)]
 struct OrderOnPad {
-    work: String,
-    number: Option<u64>,
+    offered: BTreeSet<String>,
+    refused: BTreeSet<String>,
+    ticket: Option<Ticket>,
 }
 
 struct Customer {
@@ -63,8 +87,14 @@ fn open(desk: NodeId, records: &[Value]) -> Result<Customer> {
     for raw in records {
         let note = Note::deserialize(raw).map_err(|e| e.to_string())?;
         // Recompute the same decision from the preceding notebook.
-        if let Note::Accepted(r) | Note::Duplicate(r) | Note::Misaddressed { reply: r, .. } = &note
-            && ada.decide(r.clone())? != note
+        let answer = match &note {
+            Note::Accepted(r) | Note::Duplicate(r) => Some(Answer::Ticket(r.clone())),
+            Note::Refused(c) | Note::RepeatedRefusal(c) => Some(Answer::Refusal(c.clone())),
+            Note::Misaddressed { reply, .. } => Some(reply.clone()),
+            _ => None,
+        };
+        if let Some(answer) = answer
+            && ada.decide(answer)? != note
         {
             return Err("wrong receipt decision".into());
         }
@@ -76,18 +106,34 @@ fn open(desk: NodeId, records: &[Value]) -> Result<Customer> {
 impl Customer {
     fn prompt(&self, prompt: Prompt) -> Result<Note> {
         let attempt = self.next_attempt;
+        let request = |submit| Submit { attempt, submit };
         let (lookup, via) = match prompt {
-            Prompt::Submit(submit) => return Ok(Note::Asked(Submit { attempt, submit })),
+            Prompt::Submit(submit) => return Ok(Note::Asked(request(submit))),
+            Prompt::Offer { offer, at } => {
+                return Ok(Note::Offered {
+                    at,
+                    request: request(offer),
+                });
+            }
+            Prompt::RetryWork { retry, at } => {
+                return Ok(Note::Retrying {
+                    at,
+                    request: request(retry),
+                });
+            }
             Prompt::Retry { retry, at } => {
                 // Reuse the work on the pad, never the old envelope.
                 let entry = self.orders.get(&retry).ok_or("no such order to retry")?;
+                if entry.offered.len() != 1 {
+                    return Err("retry needs the offered work".into());
+                }
                 let submit = Order {
                     name: retry,
-                    work: entry.work.clone(),
+                    work: entry.offered.first().unwrap().clone(),
                 };
                 return Ok(Note::Retrying {
                     at,
-                    request: Submit { attempt, submit },
+                    request: request(submit),
                 });
             }
             Prompt::Lookup { lookup, lookup_via } => (lookup, lookup_via),
@@ -112,34 +158,68 @@ impl Customer {
             .expect("unrecognized attempt")
             .question
         {
-            Question::Submit(desk) | Question::Lookup(desk) => desk,
+            Question::Submit { desk, .. } | Question::Lookup(desk) => desk,
         }
     }
 
     // Find the order by the attempt, not by the name in the reply.
     // Even a perfectly good old ticket could be on the wrong envelope.
-    fn decide(&self, reply: Reply) -> Result<Note> {
+    fn decide(&self, reply: Answer) -> Result<Note> {
         let waiting = self
             .pending
-            .get(&reply.attempt)
-            .ok_or("unsolicited ticket")?;
+            .get(&reply.attempt())
+            .ok_or("unsolicited answer")?;
         let entry = &self.orders[&waiting.name];
-        let order = &reply.ticket.order;
-        if waiting.name != order.name || entry.work != order.work {
+        let order = match &reply {
+            Answer::Ticket(r) => &r.ticket.order,
+            Answer::Refusal(c) => &c.conflict,
+        };
+        let answers_question = match &waiting.question {
+            Question::Submit { work, .. } => *work == order.work,
+            Question::Lookup(_) => matches!(reply, Answer::Ticket(_)),
+        };
+        if waiting.name != order.name || !answers_question {
             return Ok(Note::Misaddressed {
                 expected: waiting.name.clone(),
                 reply,
             });
         }
-        let number = reply.ticket.number;
-        if number == 0 || entry.number.is_some_and(|old| old != number) {
-            return Err("conflicting ticket".into());
+        let refused = entry.refused.contains(&order.work);
+        match reply {
+            Answer::Ticket(r) => {
+                if refused
+                    || r.ticket.number == 0
+                    || entry.ticket.as_ref().is_some_and(|old| old != &r.ticket)
+                {
+                    return Err("conflicting ticket".into());
+                }
+                Ok(if entry.ticket.is_some() {
+                    Note::Duplicate(r)
+                } else {
+                    Note::Accepted(r)
+                })
+            }
+            Answer::Refusal(c) => {
+                if entry.ticket.as_ref().is_some_and(|t| t.order == c.conflict) {
+                    return Err("refusal of ticketed work".into());
+                }
+                Ok(if refused {
+                    Note::RepeatedRefusal(c)
+                } else {
+                    Note::Refused(c)
+                })
+            }
         }
-        if entry.number.is_some() {
-            Ok(Note::Duplicate(reply))
-        } else {
-            Ok(Note::Accepted(reply))
-        }
+    }
+
+    fn wait_for_submit(&mut self, desk: NodeId, order: &Order) {
+        self.wait_for(
+            &order.name,
+            Question::Submit {
+                desk,
+                work: order.work.clone(),
+            },
+        );
     }
 
     fn wait_for(&mut self, name: &Name, question: Question) {
@@ -155,27 +235,31 @@ impl Customer {
 
     fn remember(&mut self, note: &Note) -> Result<()> {
         match note {
-            Note::Asked(ask) if ask.attempt == self.next_attempt => {
-                let name = &ask.submit.name;
-                if self.orders.contains_key(name) {
-                    return Err("use retry for an existing order".into());
+            Note::Asked(request) | Note::Offered { request, .. }
+                if request.attempt == self.next_attempt =>
+            {
+                let order = &request.submit;
+                let desk = if let Note::Offered { at, .. } = note {
+                    *at
+                } else {
+                    if self.orders.contains_key(&order.name) {
+                        return Err("use offer or retry for an existing name".into());
+                    }
+                    self.desk
+                };
+                let entry = self.orders.entry(order.name.clone()).or_default();
+                if !entry.offered.insert(order.work.clone()) {
+                    return Err("use retry for work already offered".into());
                 }
-                self.orders.insert(
-                    name.clone(),
-                    OrderOnPad {
-                        work: ask.submit.work.clone(),
-                        number: None,
-                    },
-                );
-                self.wait_for(name, Question::Submit(self.desk));
+                self.wait_for_submit(desk, order);
             }
             Note::Retrying { at, request } if request.attempt == self.next_attempt => {
                 let name = &request.submit.name;
                 let entry = self.orders.get(name).ok_or("no such order to retry")?;
-                if entry.work != request.submit.work {
-                    return Err("a retry must keep the original work".into());
+                if !entry.offered.contains(&request.submit.work) {
+                    return Err("a retry must keep the offered work".into());
                 }
-                self.wait_for(name, Question::Submit(*at));
+                self.wait_for_submit(*at, &request.submit);
             }
             Note::Checking(q)
                 if q.attempt == self.next_attempt && self.orders.contains_key(&q.lookup) =>
@@ -199,11 +283,19 @@ impl Customer {
                 self.orders
                     .get_mut(&reply.ticket.order.name)
                     .unwrap()
-                    .number = Some(reply.ticket.number);
+                    .ticket = Some(reply.ticket.clone());
                 self.pending.remove(&reply.attempt);
             }
             Note::Duplicate(reply) => {
                 self.pending.remove(&reply.attempt);
+            }
+            Note::Refused(c) | Note::RepeatedRefusal(c) => {
+                self.orders
+                    .get_mut(&c.conflict.name)
+                    .unwrap()
+                    .refused
+                    .insert(c.conflict.work.clone());
+                self.pending.remove(&c.attempt);
             }
             // A mismatch closes neither the stamped attempt nor any other.
             Note::Misaddressed { .. } => (),
@@ -226,8 +318,8 @@ impl time::Node for Customer {
                     assert_eq!(self.route(u.attempt), *from);
                     Note::Unknown(u)
                 } else {
-                    let reply = Reply::deserialize(payload).expect("ticket reply");
-                    assert_eq!(self.route(reply.attempt), *from);
+                    let reply = Answer::deserialize(payload).expect("ticket reply");
+                    assert_eq!(self.route(reply.attempt()), *from);
                     self.decide(reply).expect("customer ticket")
                 }
             }
@@ -237,7 +329,9 @@ impl time::Node for Customer {
         ctx.save(&note);
         match &note {
             Note::Asked(ask) => ctx.send(self.desk, ask),
-            Note::Retrying { at, request } => ctx.send(*at, request),
+            Note::Offered { at, request } | Note::Retrying { at, request } => {
+                ctx.send(*at, request)
+            }
             Note::Checking(q) => ctx.send(q.via, q),
             _ => (),
         }
@@ -282,6 +376,9 @@ impl time::Node for Office {
 }
 
 #[cfg(test)]
+mod offers;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -306,6 +403,9 @@ mod tests {
             Ok(Prompt::Only { .. })
         ));
         for bad in [
+            json!({"offer":{"name":a1,"work":"rush"},"at":0,"retry":a1}),
+            json!({"offer":a1,"at":0}),
+            json!({"offer":{"name":a1,"work":"rush"}}),
             json!({"retry":a1}),
             json!({"retry":a1,"at":1,"work":"rush"}),
             json!({"retry":a1,"at":1,"lookup_via":4}),
@@ -339,7 +439,7 @@ mod tests {
         assert_eq!(ada.route(9), zero);
         let mut late = Reply::deserialize(&notes[4]["duplicate"]).unwrap();
         late.ticket.number = 2;
-        assert!(ada.decide(late).is_err());
+        assert!(ada.decide(Answer::Ticket(late)).is_err());
         assert!(open(zero, notes)?.pending.is_empty());
         Ok(())
     }
@@ -354,7 +454,10 @@ mod tests {
         // despite two newer attempts. No preference for the latest try.
         let before = open(NodeId(0), &notes[..3])?;
         let old = Reply::deserialize(&notes[4]["duplicate"]).unwrap();
-        assert!(matches!(before.decide(old)?, Note::Accepted(_)));
+        assert!(matches!(
+            before.decide(Answer::Ticket(old))?,
+            Note::Accepted(_)
+        ));
         let mut pad = notes[..4].to_vec();
         let ada = open(NodeId(0), &pad)?;
         assert!(

@@ -20,18 +20,21 @@ enum Record {
     Published(Page),
 }
 
-// Refuse the offer, not the original order. Don't enclose a ticket.
-#[derive(Serialize)]
-struct Conflict {
-    attempt: u64,
-    conflict: Order,
-}
-
 impl Ticket {
     fn reply(&self, attempt: u64) -> Reply {
         Reply {
             attempt,
             ticket: self.clone(),
+        }
+    }
+
+    fn answer(&self, ctx: &mut Context, to: NodeId, ask: Submit) {
+        let attempt = ask.attempt;
+        if self.order == ask.submit {
+            ctx.send(to, self.reply(attempt));
+        } else {
+            let conflict = ask.submit;
+            ctx.send(to, Conflict { attempt, conflict });
         }
     }
 }
@@ -98,8 +101,7 @@ fn restore(spec: &NodeSpec, records: &[Value]) -> Result<Desk> {
         match Record::deserialize(raw).map_err(|e| e.to_string())? {
             Record::Protocol(v) => saves.push(v),
             Record::Published(page) => {
-                let order = page.ticket.as_ref().map(|t| t.order.clone());
-                if page != book.enter(order)? {
+                if page != book.enter(page.order()) {
                     return Err("inconsistent ticket history".into());
                 }
             }
@@ -149,16 +151,23 @@ impl Desk {
         let order = self.dialect.order(entry);
         self.claims.insert(slot, order);
         while let Some(order) = self.claims.remove(&Slot(self.book.cursor)) {
-            let page = self.book.enter(order).expect("ticket book");
+            let page = self.book.enter(order);
             ctx.save(Record::Published(page.clone()));
-            if let Some(ticket) = page.ticket {
-                self.waiting.retain(|ask| {
-                    if ask.submit != ticket.order {
-                        return true;
-                    }
-                    ctx.send(self.customer, ticket.reply(ask.attempt));
-                    false
-                });
+            if let Page::Published {
+                ticket: Some(ticket),
+                ..
+            } = page
+            {
+                // This binding settles every offer for the name. An
+                // incompatible offer might never get a slot of its own.
+                // Send refusals first so the two decisions can be cut apart.
+                let (matching, refused): (Vec<_>, Vec<_>) = self
+                    .waiting
+                    .extract_if(.., |ask| ask.submit.name == ticket.order.name)
+                    .partition(|ask| ask.submit == ticket.order);
+                for ask in refused.into_iter().chain(matching) {
+                    ticket.answer(ctx, self.customer, ask);
+                }
             }
         }
     }
@@ -180,13 +189,7 @@ impl time::Node for Desk {
                 // A published name has a final binding. Answer on this
                 // new route before registering a waiter or proposing.
                 if let Some(ticket) = self.book.issued.get(&ask.submit.name) {
-                    let attempt = ask.attempt;
-                    if ticket.order == ask.submit {
-                        ctx.send(*from, ticket.reply(attempt));
-                    } else {
-                        let conflict = ask.submit;
-                        ctx.send(*from, Conflict { attempt, conflict });
-                    }
+                    ticket.answer(ctx, *from, ask);
                     return None;
                 }
                 proposal = Input {

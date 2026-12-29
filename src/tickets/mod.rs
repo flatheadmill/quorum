@@ -54,6 +54,14 @@ struct Reply {
     ticket: Ticket,
 }
 
+// Refuse the offered work under this name. Don't enclose a ticket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Conflict {
+    attempt: u64,
+    conflict: Order,
+}
+
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
@@ -70,12 +78,27 @@ struct Unknown {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    slot: Slot,
-    // An explicit null is a no-op. A missing field is a damaged page.
-    #[serde(deserialize_with = "Option::deserialize")]
-    ticket: Option<Ticket>,
+#[serde(untagged, deny_unknown_fields)]
+enum Page {
+    Published {
+        slot: Slot,
+        // Explicit null is a no-op. A missing field is a damaged page.
+        #[serde(deserialize_with = "Option::deserialize")]
+        ticket: Option<Ticket>,
+    },
+    Conflict {
+        slot: Slot,
+        conflict: Order,
+    },
+}
+
+impl Page {
+    fn order(&self) -> Option<Order> {
+        match self {
+            Self::Published { ticket, .. } => ticket.as_ref().map(|t| t.order.clone()),
+            Self::Conflict { conflict, .. } => Some(conflict.clone()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -85,25 +108,29 @@ struct Book {
 }
 
 impl Book {
-    fn enter(&mut self, order: Option<Order>) -> Result<Page> {
+    fn enter(&mut self, order: Option<Order>) -> Page {
         let slot = Slot(self.cursor);
-        let ticket = if let Some(order) = order {
-            let number = self.issued.len() as u64 + 1;
-            let ticket = self
-                .issued
-                .entry(order.name.clone())
-                .or_insert_with(|| Ticket {
-                    order: order.clone(),
-                    number,
-                });
-            if ticket.order != order {
-                return Err("only unchanged orders in this exhibit".into());
-            }
-            Some(ticket.clone())
-        } else {
-            None
-        };
         self.cursor += 1;
-        Ok(Page { slot, ticket })
+        let Some(order) = order else {
+            return Page::Published { slot, ticket: None };
+        };
+        let number = self.issued.len() as u64 + 1;
+        let ticket = self
+            .issued
+            .entry(order.name.clone())
+            .or_insert_with(|| Ticket {
+                order: order.clone(),
+                number,
+            });
+        if ticket.order != order {
+            return Page::Conflict {
+                slot,
+                conflict: order,
+            };
+        }
+        Page::Published {
+            slot,
+            ticket: Some(ticket.clone()),
+        }
     }
 }
