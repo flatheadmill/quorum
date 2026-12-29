@@ -57,6 +57,12 @@ pub(crate) fn header(name: &str) -> Result<Header> {
 }
 
 pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
+    let mut s = play(name, output)?;
+    s.finalize("horizon")?;
+    Ok(s)
+}
+
+fn play(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
     let mut s = Simulator::timed(header(name)?, output, scenarios::timed_factory)?;
     for id in [ZERO, NodeId(1), NodeId(2), ADA] {
         s.spawn(id)?;
@@ -95,7 +101,6 @@ pub(crate) fn capture(name: &str, output: Box<dyn Write>) -> Result<Simulator> {
     if name.starts_with("come-back-") {
         come_back(&mut s, name.ends_with("-held"))?;
     }
-    s.finalize("horizon")?;
     Ok(s)
 }
 
@@ -120,6 +125,35 @@ fn come_back(s: &mut Simulator, held: bool) -> Result<()> {
         s.run(54)?;
         s.client_message(ADA, json!({"lookup_via":VIA}))?;
         s.run(58)?;
+    }
+    Ok(())
+}
+
+// The exhibit stops with a real reply pending. Let it through without
+// any new request: another delivery is not another acceptance.
+#[test]
+fn when_the_road_reopens() -> Result<()> {
+    use crate::{projection::Tape, replay, tape};
+    for name in ["come-back-paxos-held", "come-back-raft-held"] {
+        let mut s = play(name, Box::new(std::io::sink()))?;
+        let accepted = s.persistent()[&ADA][2]["accepted"].clone();
+        s.run(90)?;
+        s.finalize("horizon")?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        replay::timed(&t, replay::Mode::Strict, scenarios::timed_factory)?;
+        let notes = &t.projection.persistent[&ADA];
+        assert_eq!(notes.len(), 4);
+        assert_eq!(accepted["attempt"], 8);
+        assert_eq!(
+            notes[3],
+            json!({"duplicate":{"attempt":7,"ticket":accepted["ticket"]}})
+        );
+        let h = t.projection.header.as_ref().unwrap();
+        let ada = h.nodes.iter().find(|s| s.node == ADA).unwrap();
+        scenarios::timed_factory(ada, notes)?;
+        let mut conflict = notes.clone();
+        conflict[3]["duplicate"]["ticket"]["number"] = json!(2);
+        assert!(scenarios::timed_factory(ada, &conflict).is_err());
     }
     Ok(())
 }

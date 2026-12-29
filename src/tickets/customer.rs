@@ -9,6 +9,7 @@ enum Note {
     Checking(Lookup),
     Unknown(Unknown),
     Accepted(Reply),
+    Duplicate(Reply),
 }
 
 enum Waiting {
@@ -34,7 +35,7 @@ pub(crate) fn customer(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn tim
         answer: None,
     };
     for raw in records {
-        ada.remember(Note::deserialize(raw).map_err(|e| e.to_string())?)?;
+        ada.remember(&Note::deserialize(raw).map_err(|e| e.to_string())?)?;
     }
     Ok(Box::new(ada))
 }
@@ -47,10 +48,10 @@ impl Customer {
         }
     }
 
-    fn remember(&mut self, note: Note) -> Result<()> {
+    fn remember(&mut self, note: &Note) -> Result<()> {
         match note {
             Note::Asked(ask) if self.order.is_none() && ask.attempt == self.next_attempt => {
-                self.order = Some(ask.submit);
+                self.order = Some(ask.submit.clone());
                 self.pending.insert(ask.attempt, Waiting::Submit);
                 self.next_attempt += 1;
             }
@@ -74,7 +75,15 @@ impl Customer {
                 self.pending
                     .remove(&reply.attempt)
                     .ok_or("unsolicited ticket")?;
-                self.answer = Some(reply.ticket);
+                self.answer = Some(reply.ticket.clone());
+            }
+            Note::Duplicate(reply) => {
+                if self.answer.as_ref() != Some(&reply.ticket) {
+                    return Err("conflicting ticket".into());
+                }
+                self.pending
+                    .remove(&reply.attempt)
+                    .ok_or("unsolicited duplicate")?;
             }
             _ => return Err("inconsistent customer notebook".into()),
         }
@@ -104,18 +113,22 @@ impl time::Node for Customer {
                 } else {
                     let reply = Reply::deserialize(payload).expect("ticket reply");
                     assert_eq!(self.route(reply.attempt), *from);
-                    Note::Accepted(reply)
+                    if self.answer.is_some() {
+                        Note::Duplicate(reply)
+                    } else {
+                        Note::Accepted(reply)
+                    }
                 }
             }
             Event::Wake => unreachable!("the customer sets no timer"),
         };
+        self.remember(&note).expect("customer notebook");
         ctx.save(&note);
         match &note {
             Note::Asked(ask) => ctx.send(self.desk, ask),
             Note::Checking(q) => ctx.send(q.via, q),
             _ => (),
         }
-        self.remember(note).expect("customer notebook");
         None
     }
 }

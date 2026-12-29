@@ -30,7 +30,10 @@ ticket. In Raft there's a page for the opening no-op either way.
 Those are one-based lines. The difference is visible at the same
 time in all four films: Zero answers at 33, Ada hears at 35.
 Between construction and the answer Zero processes just Start
-and the lookup. Nothing tells the new desk about its former claim.
+and the lookup. The events and local times agree; the host input
+numbers differ. Nothing tells the new desk about its former claim.
+Unknown here means **no published number here**, not “no trace
+of A1.”
 
 ## Two letters to keep out of the way
 
@@ -40,7 +43,11 @@ would hold a fresh reply on that road as well. Ada writes down
 a new attempt, 8, and uses a second route in both directions:
 3 → 4 → 0 → 4 → 3. Four is a forwarding office with no storage,
 no vote and no knowledge of tickets. Ada keeps her own notebook.
-In `held` the reply to 7 is still queued on 0 → 3 at the end.
+She hears from Four, not directly from Zero. In `held` the reply
+to 7 is still queued on 0 → 3 at the end. Run
+`cargo test --locked --offline --lib when_the_road_reopens` to
+let it through at 90. Ada records a duplicate, not a second
+acceptance. A different number would be an error.
 
 And a letter can come from Zero itself. Read line 337 in
 `come-back-paxos-held`. Zero sent Chosen to itself before it died.
@@ -57,8 +64,11 @@ answer in the held film.
 
 ## What changes the answer?
 
-Continue `claim` only. Reopen the roads at 38. Old responses reach
-Zero, but it still needs a new campaign. No customer resubmits.
+Continue `claim` only. At 38 Two's old responses reach Zero.
+Each dispatch closes with zero effects (Multi-Paxos line 358,
+Raft 376 and 379). The repair does need peers. Zero has already
+set its timer at Start, before Ada asks (312 or 330); the lookup
+doesn't touch it. No customer resubmits.
 
 * Multi-Paxos starts a campaign at 40. It adopts A1, reclaims
   slot zero and publishes the ticket for the first time at 44
@@ -68,6 +78,10 @@ Zero, but it still needs a new campaign. No customer resubmits.
   without publishing it twice, relearns A1, publishes the ticket
   and advances over the new no-op (lines 526–534).
 
-Only at 54 does Ada ask again. At 58 she accepts ticket 1 on
+The `relearning` label belongs to the bench. The previous life
+claimed the entry; the desk has to learn it afresh.
+
+The script prompts Ada to ask again at 54, after both repairs.
+At 58 she accepts ticket 1 on
 attempt 9 (line 653 in Multi-Paxos, 634 in Raft). The published
 page preceded the question. The question didn't repair the book.

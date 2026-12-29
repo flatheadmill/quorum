@@ -3,7 +3,7 @@ use quorum::{
     NodeId, Result,
     projection::Tape,
     replay::{self, Mode},
-    scenarios, tape,
+    scenarios, tape, time,
 };
 use serde_json::{Value, json};
 use std::io;
@@ -38,22 +38,8 @@ fn continuation(protocol: &str, ending: &str) -> Result<Tape> {
         tape::save_prefix_hash(saves)
     );
 
-    // No other turn at Zero before the first lookup is answered and heard.
-    let after = &t.rows[recovery.seq as usize..];
-    let inputs: Vec<_> = after
-        .iter()
-        .take_while(|r| r.when <= 35)
-        .filter(|r| r.what == "dispatch" && r.fields["to"] == ZERO.0)
-        .collect();
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[0].why, "start");
-    assert_eq!(inputs[1].fields["from"], OFFICE.0);
-    assert_eq!(inputs[1].fields["message"]["attempt"], 8);
-    assert_eq!(
-        inputs[1].fields["message"]["lookup"],
-        json!({"customer":"Ada","order":1})
-    );
     // Both lookups take a single return send, not even a reschedule.
+    let after = &t.rows[recovery.seq as usize..];
     for r in after.iter().filter(|r| {
         r.what == "dispatch"
             && r.why == "message"
@@ -71,6 +57,16 @@ fn continuation(protocol: &str, ending: &str) -> Result<Tape> {
     Ok(t)
 }
 
+// Compare events and local times. Host input numbers differ.
+fn before_help(t: &Tape) -> Vec<(time::LocalTime, &time::Event)> {
+    t.projection
+        .timed_inputs
+        .values()
+        .filter(|i| i.to == ZERO && (31..=35).contains(&i.observed_at.0))
+        .map(|i| (i.observed_at, &i.event))
+        .collect()
+}
+
 #[test]
 fn ask_before_help_arrives() -> Result<()> {
     let order = json!({"name":{"customer":"Ada","order":1},"work":"regular"});
@@ -79,6 +75,17 @@ fn ask_before_help_arrives() -> Result<()> {
         let held = continuation(protocol, "held")?;
         let claim = continuation(protocol, "claim")?;
         assert_eq!(held.projection.tick, 35);
+        let events = before_help(&held);
+        assert_eq!(events, before_help(&claim));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, &time::Event::Start);
+        assert_eq!(
+            events[1].1,
+            &time::Event::Message {
+                from: OFFICE,
+                payload: json!({"attempt":8,"lookup":order["name"],"via":OFFICE}),
+            }
+        );
         let first = &held.projection.persistent[&ADA];
         let second = &claim.projection.persistent[&ADA];
         assert_eq!(first[..2], second[..2]);
