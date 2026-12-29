@@ -338,4 +338,89 @@ mod tests {
         }
         Ok(())
     }
+
+    // Feed the service a chosen sequence, not a claim that Raft
+    // delivers out of order. No waiting customer at this replica.
+    #[test]
+    fn later_offer_arrives_first() -> Result<()> {
+        for protocol in ["paxos", "raft"] {
+            let h = scenarios::header(&format!("another-desk-{protocol}-retry"))?;
+            let spec = h.nodes.iter().find(|s| s.node == ONE).unwrap();
+            for (first, later) in [("regular", "rush"), ("rush", "regular")] {
+                let mut desk = restore(spec, &[])?;
+                let order =
+                    |n, work: &str| json!({"name":{"customer":"Ada","order":n},"work":work});
+                let entry = |o: Value| {
+                    if protocol == "raft" {
+                        json!(["cmd", o])
+                    } else {
+                        o
+                    }
+                };
+                let mut out = vec![];
+                for (slot, value) in [(1, order(1, later)), (2, order(2, "regular"))] {
+                    desk.claim(&mut Context::new(ONE, &mut out), Slot(slot), entry(value));
+                }
+                assert!(out.is_empty());
+                assert_eq!(desk.book.cursor, 0);
+                let lookup =
+                    ask(json!({"attempt":7,"lookup":{"customer":"Ada","order":1},"via":ADA}));
+                let (reply, _) = turn(&mut desk, 27, lookup);
+                assert!(
+                    matches!(&reply[..], [Desire::Send {to: ADA, message}] if message.get("unknown").is_some())
+                );
+                desk.claim(
+                    &mut Context::new(ONE, &mut out),
+                    Slot(0),
+                    entry(order(1, first)),
+                );
+                let pages = out
+                    .into_iter()
+                    .map(|d| match d {
+                        Desire::Save { record } => record,
+                        _ => panic!("no return path at this desk"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    pages[1],
+                    json!({"published":{"slot":1,"conflict":order(1,later)}})
+                );
+                // At each possible cut a fresh reader has only that prefix.
+                // Re-deliver all claims in reverse, including old slots.
+                for cut in 0..=pages.len() {
+                    let mut reader = restore(spec, &pages[..cut])?;
+                    let mut effects = vec![];
+                    for (slot, value) in [
+                        (2, order(2, "regular")),
+                        (1, order(1, later)),
+                        (0, order(1, first)),
+                    ] {
+                        reader.claim(
+                            &mut Context::new(ONE, &mut effects),
+                            Slot(slot),
+                            entry(value),
+                        );
+                    }
+                    let suffix = pages[cut..]
+                        .iter()
+                        .map(|record| Desire::Save {
+                            record: record.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(effects, suffix);
+                }
+                let reopened = restore(spec, &pages)?;
+                for d in [&desk, &reopened] {
+                    assert_eq!(d.book.cursor, 3);
+                    for (n, work) in [(1, first), (2, "regular")] {
+                        let o = Order::deserialize(order(n, work)).unwrap();
+                        let ticket = &d.book.issued[&o.name];
+                        assert_eq!(ticket.order, o);
+                        assert_eq!(ticket.number, n);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
