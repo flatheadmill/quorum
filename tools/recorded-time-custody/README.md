@@ -38,7 +38,8 @@ bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY
 One argument only. The external experiment belonged to `c24efe4`.
 The baseline uses the working checkout, not a detached custody subject.
 It verifies the entire oracle before replacing `target/replacement-evidence/`
-and clearing the test-produced faulty-answer tape in `target/duel-evidence/`.
+and clearing the faulty-answer tape in `target/duel-evidence/` and the 161
+named test tapes and JSON sidecars in `target/paxos-account-evidence/`.
 Only a successful run seals the results and validation transcript. Never
 interpret `baseline: complete` as external acceptance or full reproduction.
 
@@ -61,6 +62,23 @@ with the linked account. Require the identified debug CLI's stdout to match
 both the linked rendering and the sealed bytes in each form. Record the
 unchanged four judgment hashes, not new judgments. Identical reports
 alone do not identify the executable.
+
+### Current test outputs
+
+Both runners also check the fresh counterexamples written by the Rust
+tests. Custody starts in an empty target. Use the oracle's 161
+`counterexample/` labels to require the exact top-level tape set, **not**
+to assign old answers to new inputs. Some writers now emit schema 2.
+Check each test report and both CLI forms against the linked reader.
+Independently join citations to raw rows in the valid prefix, check
+admission and evidence boundaries, and retain the continued campaign's
+ordered choices and claims. Check the faulty Duel control's covered empty
+start and complete report on its own fresh bytes. Its five violations
+remain assertions in `tests/duel.rs`.
+
+These are regressions, not additions to the 450 frozen reports or the
+custody inventory. The old Slice 2, Calm, account and Duel scripts and
+their directory layouts are historical. See `a181ae7` for the scripts.
 
 ## Custody admission
 

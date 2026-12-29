@@ -59,17 +59,18 @@ bash scripts/check-replacement-without-borrowed-memory.sh "$SEALED_COMPATIBILITY
 ```
 
 Give exactly one argument. The command replaces `target/replacement-evidence/`
-and clears the generated faulty-answer tape in `target/duel-evidence/` before
-running the tests. It captures the 48 accepted names twice, checks all 124
-roles (five expected replay divergences), compares six projections and
-regenerates 450 complete historical reports. It retains the validation
-transcript, manifests and seal. See the [custody tool](../tools/recorded-time-custody/README.md)
+and clears the faulty-answer tape in `target/duel-evidence/` and the 161
+test tapes and their JSON reports in `target/paxos-account-evidence/`.
+It runs the Rust tests and checks their fresh outputs. It also captures
+the 48 accepted names twice, checks all 124 roles (five expected replay
+divergences), compares six projections and regenerates 450 complete
+historical reports. It retains the validation transcript, manifests and seal. See the [custody tool](../tools/recorded-time-custody/README.md)
 for the inventory and the separate full reproduction command.
 
 This is a baseline, **not** full custody or external acceptance. The second
 argument belonged to the external experiment at `c24efe4` and is refused.
 Earlier `check-slice2`, `check-calm`, `check-paxos-account` and `check-duel`
-scripts describe their historical revisions, not this command.
+scripts are retired. Their artifacts describe their historical revisions.
 
 ## Schema 3: recorded wake custody
 
@@ -422,10 +423,9 @@ learning paths, including self-Chosen and the same value under a later ballot.
 Commit carries the JSON value alone, including null. Claims may be sparse;
 they are not in-order application. Nack never triggers retry or abandonment.
 
-The sealed historical Calm evidence contains the following artifacts.
-Current replacement evidence regenerates native captures under schema 2 and
-compares their bodies with those immutable bytes using only the exact
-commissioned projection:
+The current command compares the schema-2 Calm capture to the historical
+full tape by the exact commissioned projection. It does not rebuild the
+entire historical Calm directory, which contained:
 
 - `calm.a.jsonl` and `calm.b.jsonl`: byte-identical complete captures.
 - `calm.replay.json` and `calm.prefixes.json`: public validation reports.
@@ -532,25 +532,13 @@ byte-identical, including the historical `multi-paxos-account/1` identity and
 New-contract reports declare `multi-paxos-account/2` and
 `replacement-without-borrowed-memory/1`.
 
-### External probe bundle
+### Historical external experiment
 
-The optional directory contains `probes.json`, exact probe sources and
-independent rerun receipts. The manifest's `implementation`
-must equal the fixed candidate's captured build identity. Its `probes` array
-contains exactly one `raft` and one `multi-paxos` entry. Each entry names:
-
-- `protocol`, the pre-execution `prediction` and `causal_account`;
-- `sources`, a relative-path-to-SHA-256 map, and the executable `argv`;
-- `independent_receipt` and `independent_receipt_sha256`.
-
-Each receipt binds the same implementation, source map and prediction,
-`matches_prediction: true`, `returncode: 0`, and the independent run's
-`stdout_sha256`. The command copies the exact sources and receipt, executes
-the probe in its retained directory, and requires byte-identical stdout.
-It supplies `QUORUM_REPO`, `QUORUM_BINARY` and `QUORUM_EVIDENCE_DIR`; Cargo's
-cache remains an ordinary build dependency, not protocol input. Both outputs
-and exit status are retained. Receipt reproduction is evidence, not acceptance;
-reviewers still judge the result.
+At `c24efe4` the replacement experiment took a second argument with
+independent Raft and Multi-Paxos probe sources, predictions and rerun
+receipts. Those receipts belong to that revision. The baseline no longer
+takes a probe bundle. The separate [recorded-time custody command](../tools/recorded-time-custody/README.md)
+has its own paired-probe and explicit `--no-probes` modes.
 
 ## Schema 2: replacement without borrowed memory
 
@@ -964,47 +952,23 @@ A later matching acceptance can support a later reply, not an earlier one.
 `no_conflicting_choices` needs readable fulfilled-save and initial-state
 coverage; two readable conflicting certificates still establish violation.
 
-`check-paxos-account.sh` requires a retained-evidence directory and the exact
-interpretation file named by the report. It replaces only generated account
-evidence plus the existing Calm/Slice-2 generated directories.
-The original retained tapes and checksums are read-only inputs, never recaptured.
-`QUORUM_ACCOUNT_REVIEW_EVIDENCE` optionally supplies a checksummed review
-directory containing the inactive-campaign pair and continued-contradiction
-probe; the command preserves those inputs and verifies their repaired
-judgments alongside the self-contained regressions.
-`QUORUM_ACCOUNT_AUDIT_EVIDENCE` optionally supplies the fixed audit bundle.
-Its checksummed learned-then-own-quorum, header-mismatch, signed-zero control
-pair and five honest-history samples are read-only inputs. Certificate joins
-use the same value equality rather than textual number spelling.
-If that bundle includes `SHA256SUMS.postaccept`, the command also checks its
-early-Accepted/control tapes and probe source without changing them. The pair
-must have established receiver conformance while preserving early testimony
-in claim evidence. Self-contained regressions additionally cover a whole early
-quorum, a repeated member after issuance, and pre-issuance Send admission with
-post-issuance dispatch, plus unreadable replies on each side of the issuance
-boundary.
-The optional `SHA256SUMS.timing` manifest supplies the immutable prequorum,
-repeated-member, same-tick, delayed-dispatch and unreadable-input controls.
-Its malformed-client probe must retain the client finding while establishing
-receiver conformance at line 138 with no reply gap.
-The command also requires every indeterminate obligation to carry a real gap
-or located unavailable dependency.
-The command runs the existing regression checks and independent counterexamples,
-judges every retained receiver tape and adoption probe, checks deterministic
-JSON/human output and original one-based citations, and writes:
+### Fresh regressions and historical evidence
 
-- Per-input `.report.json` and `.human.txt` reports.
-- `judgments.json`, with all retained/counterexample outcomes and cited findings.
-- `retained-judgments.json`, covering Calm, the chosen-before-known cut,
-  unsupported owner, and real adoption history.
-- `review-judgments.json` and `review-inputs.sha256` when review inputs are supplied.
-- `audit-judgments.json` and `audit-inputs.sha256` when audit inputs are supplied.
-- `postaccept-judgments.json` when the post-acceptance audit manifest is supplied.
-- `timing-judgments.json` when the timing audit manifest is supplied.
-- `interpretation-gap-dependencies.json`.
-- `manifest.json`, `source-manifest.sha256`, and `retained-inputs.sha256`,
-  fixing the source base/status, interpretation and original evidence identities.
-- `validation.txt` and `SHA256SUMS`, including the finished validation transcript.
+The Rust tests write counterexamples under `target/paxos-account-evidence/`.
+The evidence commands check the 161 current tapes against the test reports
+and both CLI forms. They check one-based citations against each valid prefix,
+join choice witnesses to distinct fulfilled acceptance saves, and require
+support and counterevidence to respect each claim or obligation boundary.
+An indeterminate obligation must cite a finding or a located unavailable
+premise. In the continued contradictory campaign, the two first quorums
+remain on lines 193 and 226. The faulty Duel control is separate.
+
+These are checks of fresh outputs, not comparisons to old answers with
+the same filenames. The independent sealed comparison uses the original
+inputs and both complete report forms. For the historical retained, review,
+audit, post-acceptance and timing bundles, see the account evidence at
+`a181ae7`. Its optional inputs, judgment files and validation transcript
+are archival; the current commands do not rebuild that directory.
 
 ## Boundary
 

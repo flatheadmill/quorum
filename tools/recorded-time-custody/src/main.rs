@@ -23,6 +23,7 @@ macro_rules! require {
 }
 mod compatibility;
 mod controls;
+mod fresh_accounts;
 mod history;
 mod inventory;
 mod legacy_reports;

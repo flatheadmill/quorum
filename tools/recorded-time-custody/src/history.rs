@@ -81,7 +81,7 @@ pub fn plan(g: &mut Gate) -> R<()> {
     Ok(())
 }
 
-// The original oracle hashes Python's sorted, comma-space diagnostic object.
+// The original oracle hashes a sorted, comma-space diagnostic object.
 // Only this flat seven-field report used that representation.
 pub(super) fn diagnostic(stdout: &[u8], identity: &V) -> R<String> {
     let mut data: V = serde_json::from_slice(stdout)?;
@@ -278,6 +278,7 @@ fn compatibility(g: &mut Gate, old: &V, debug: &Path, hash: &str) -> R<()> {
     )?;
     save(&g.out.join("legacy-comparison.json"), &comparison)?;
     let index = read(&oracle.join("snapshot-inventory.json"))?;
+    fresh_accounts::check(&index, debug)?;
     for group in ["account_cases", "duel_cases"] {
         for (i, case) in index[group].as_array().unwrap().iter().enumerate() {
             let key = format!("oracle/{group}/{i:03}");
@@ -304,7 +305,7 @@ fn compatibility(g: &mut Gate, old: &V, debug: &Path, hash: &str) -> R<()> {
     for reference in references.as_array().unwrap() {
         let name = field(reference, "scenario")?;
         let (relative, current) = if name == "declared-faulty-answer-control" {
-            let file = "target/duel-evidence/declared-faulty-answer-to-first-choice.jsonl";
+            let file = replacement::FAULT;
             same_body(
                 &fs::read(g.work.join("legacy/declared-duel-control.jsonl"))?,
                 &fs::read(file)?,

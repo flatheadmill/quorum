@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 pub(super) const C24: &str = "be78fa16a343329b7dd3adaf22f0e843980b652c946c35f6ac29565436bb730b";
 const COMMISSION: &str = "89df22ed837dc34b3f7fc3bba55d4b2afaaafaa29f16b673f04c17031d9a899c";
 const EXTRACT: &str = "9704dedd154826486c440ca17a2aec1b537f206cfe09e200b041776b9b72100b";
-const FAULT: &str = "target/duel-evidence/declared-faulty-answer-to-first-choice.jsonl";
+pub(super) const FAULT: &str = "target/duel-evidence/declared-faulty-answer-to-first-choice.jsonl";
 const OUTPUT: &str = "target/replacement-evidence";
 
 fn prior() -> V {
@@ -190,8 +190,8 @@ fn prepare(root: &Path, oracle: &Path) -> R<()> {
     inventory()?;
     identity(root)?;
     let manifest = source_manifest(root)?;
-    // These are the only two test outputs consumed. A cached file cannot
-    // substitute for a test that no longer produces its witness.
+    // A cached file cannot substitute for a test that no longer produces its witness.
+    fresh_accounts::prepare(&read(&oracle.join("snapshot-inventory.json"))?)?;
     if out.try_exists()? {
         fs::remove_dir_all(&out)?;
     }
@@ -413,11 +413,14 @@ fn run(root: &Path, oracle: &Path) -> R<()> {
     close_test_roles(&out, &roles)?;
     let legacy = legacy_reports::regenerate(oracle, &out.join("legacy"), &binary, &hash)?;
     println!("{}", legacy_reports::summary(&legacy)?);
+    let index = read(&oracle.join("snapshot-inventory.json"))?;
+    fresh_accounts::check(&index, &binary)?;
+    println!(
+        "Fresh account regressions: 161 counterexamples and Duel control, citations and both CLI forms."
+    );
     let commission = fs::read(oracle.join("provenance/replacement-commission.md"))?;
     require!(
-        hex(&commission) == COMMISSION
-            && read(&oracle.join("snapshot-inventory.json"))?["replacement_commission_sha256"]
-                == COMMISSION,
+        hex(&commission) == COMMISSION && index["replacement_commission_sha256"] == COMMISSION,
         "wrong replacement commission"
     );
     fs::write(out.join("replacement-commission.md"), commission)?;
