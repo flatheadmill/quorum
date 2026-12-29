@@ -1,5 +1,5 @@
-//! A referee for the single-order exhibit. No calls to the desk's book.
-//! The only possible issue is ticket one. No recovery or retries here.
+//! The opening referee knows one order. The independent page reader
+//! below also handles retries, conflicts, more customers and recovery.
 use quorum::{
     Context, Desire, NodeId, Result, Simulator,
     projection::Tape,
@@ -157,6 +157,7 @@ enum Change {
     SendFirst,
     WrongNumber,
     InventReceipt,
+    HideConflict,
 }
 use Change::*;
 struct Double(Change, Box<dyn time::Node>);
@@ -196,6 +197,13 @@ impl time::Node for Double {
         }
         for d in out {
             match d {
+                Desire::Save { record }
+                    if self.0 == HideConflict
+                        && ctx.node_id == ZERO
+                        && record.pointer("/published/conflict").is_some() =>
+                {
+                    ctx.save(json!({"published":{"slot":record["published"]["slot"],"ticket":{"number":1,"order":order()}}}));
+                }
                 Desire::Save { record } => ctx.save(record),
                 Desire::Send { to, message } => ctx.send(to, message),
                 Desire::Commit { slot, entry } => ctx.commit(slot, entry),
@@ -258,6 +266,7 @@ fn replay_can_reproduce_a_mistake() -> Result<()> {
             let zero = header.nodes.iter().find(|n| n.node == ZERO).unwrap();
             scenarios::timed_factory(zero, records)?;
             let verdict = check(&t, raft);
+            assert_eq!(pages::check(&t).is_err(), change == SkipClaim);
 
             println!("{protocol} {change:?}: strict replay passed; {verdict:?}");
             assert_eq!(verdict.err().map(|(_, reason)| reason), expected);
@@ -267,6 +276,95 @@ fn replay_can_reproduce_a_mistake() -> Result<()> {
                 number
             );
         }
+    }
+    Ok(())
+}
+
+#[path = "support/pages.rs"]
+mod pages;
+
+#[test]
+fn every_published_page_matches_its_local_claim() -> Result<()> {
+    for name in scenarios::names().filter(|name| {
+        [
+            "one-order-",
+            "come-back-",
+            "two-orders-",
+            "another-desk-",
+            "competing-offers-",
+            "two-notebooks-",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+    }) {
+        let s = scenarios::capture(name, Box::new(io::sink()))?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        assert_eq!(pages::check(&t), Ok(()), "{name}");
+    }
+    Ok(())
+}
+
+// A repeated regular job and a conflicting rush job take one page
+// apiece and neither consumes another number. Swap just that Save.
+#[test]
+fn a_readable_page_can_describe_the_wrong_claim() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let name = format!("competing-offers-{protocol}-together");
+        let real = scenarios::capture(&name, Box::new(io::sink()))?;
+        let mut h = scenarios::header(&name)?;
+        h.scenario = format!("disguised-conflict-{protocol}");
+        let factory = |spec: &tape::NodeSpec, records: &[Value]| -> Result<Box<dyn time::Node>> {
+            Ok(Box::new(Double(
+                HideConflict,
+                scenarios::timed_factory(spec, records)?,
+            )))
+        };
+        let mut s = Simulator::timed(h, Box::new(io::sink()), factory)?;
+        s.spawn_all()?;
+        s.run(26)?;
+        for work in ["regular", "rush"] {
+            s.client_message(
+                ADA,
+                json!({"offer":{"name":{"customer":"Ada","order":1},"work":work},"at":ZERO}),
+            )?;
+        }
+        s.run(36)?;
+        s.client_message(
+            ADA,
+            json!({"name":{"customer":"Ada","order":2},"work":"rush"}),
+        )?;
+        s.run(46)?;
+        s.finalize("horizon")?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        assert_eq!(
+            replay::timed(&t, Mode::Strict, factory)?.uncertified_answers,
+            0
+        );
+        assert_eq!(t.projection.persistent[&ADA], real.persistent()[&ADA]);
+        let spec = t
+            .projection
+            .header
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|s| s.node == ZERO)
+            .unwrap();
+        scenarios::timed_factory(spec, &t.projection.persistent[&ZERO])?;
+        let line = pages::check(&t).unwrap_err();
+        let fake = &t.rows[line as usize - 1];
+        let honest = &real.rows()[line as usize - 1];
+        assert_eq!(
+            honest.fields["record"]["published"]["conflict"]["work"],
+            "rush"
+        );
+        assert_eq!(
+            fake.fields["record"]["published"]["ticket"]["order"]["work"],
+            "regular"
+        );
+        println!(
+            "{protocol} line {line}: all Ada's notes match, Zero reopens, page contradicts the claim"
+        );
     }
     Ok(())
 }
