@@ -1,4 +1,4 @@
-//! Bob always writes first. Only the road to Zero changes.
+//! Independent attempts, one book.
 use quorum::{
     NodeId, Result, Simulator,
     projection::Tape,
@@ -128,6 +128,95 @@ fn first_sent_or_first_in_the_book() -> Result<()> {
                 assert_eq!(pages(&t.projection.persistent[&desk]), expected);
             }
         }
+    }
+    Ok(())
+}
+
+// A retry can get into the log before the desk has a binding. Does
+// answering it have to wait for that second copy to come round?
+#[test]
+fn one_order_in_two_slots() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let mut h = scenarios::header(&format!("two-notebooks-{protocol}-ada-first"))?;
+        h.scenario = format!("one-order-in-two-slots-{protocol}");
+        let mut s = Simulator::timed(h, Box::new(io::sink()), scenarios::timed_factory)?;
+        s.spawn_all()?;
+        let a1 = order("Ada", "regular");
+        let b1 = order("Bob", "regular");
+        let b2 = json!({"name":{"customer":"Bob","order":2},"work":"regular"});
+        s.run(26)?;
+        s.client_message(ADA, &a1)?;
+        s.run(27)?;
+        s.partition(ZERO, ADA, 18)?; // Hold both answers until 45.
+        s.client_message(BOB, &b1)?;
+        s.client_message(ADA, json!({"retry":a1["name"],"at":ZERO}))?;
+        s.run(36)?;
+
+        let one = json!({"number":1,"order":a1});
+        let two = json!({"number":2,"order":b1});
+        let three = json!({"number":3,"order":b2});
+        let mut book = vec![];
+        if protocol == "raft" {
+            book.push(json!({"slot":0,"ticket":null}));
+        }
+        let first_slot = book.len();
+        for ticket in [&one, &two, &one] {
+            book.push(json!({"slot":book.len(),"ticket":ticket}));
+        }
+        for desk in [ZERO, ONE, TWO] {
+            assert_eq!(pages(&s.persistent()[&desk]), book);
+        }
+        s.client_message(BOB, &b2)?;
+        s.run(44)?;
+        assert_eq!(s.persistent()[&ADA].len(), 2);
+        let bob = &s.persistent()[&BOB];
+        assert_eq!(bob[1], json!({"accepted":{"attempt":7,"ticket":two}}));
+        assert_eq!(bob[3], json!({"accepted":{"attempt":8,"ticket":three}}));
+        s.run(45)?;
+        s.finalize("horizon")?;
+        let t = read(&s)?;
+        book.push(json!({"slot":book.len(),"ticket":three}));
+        for desk in [ZERO, ONE, TWO] {
+            assert_eq!(pages(&t.projection.persistent[&desk]), book);
+        }
+
+        // Both letters left on the FIRST page's turn. Neither the
+        // repeated page nor the new order supplies another answer.
+        let results = || {
+            t.rows.iter().filter(|r| {
+                r.what == "result"
+                    && r.fields["node"] == ZERO.0
+                    && r.fields["outcome"] == "fulfilled"
+            })
+        };
+        let first = results()
+            .find(|r| r.why == "save" && r.fields["record"]["published"]["slot"] == first_slot)
+            .unwrap();
+        let second_copy = results()
+            .find(|r| r.why == "commit" && r.fields["slot"] == first_slot + 2)
+            .unwrap();
+        let replies: Vec<_> = results()
+            .filter(|r| r.why == "send" && r.fields["to"] == ADA.0)
+            .map(|r| {
+                assert!(first.seq < r.seq && r.seq < second_copy.seq);
+                assert_eq!(r.fields["parent_input_id"], first.fields["parent_input_id"]);
+                r.fields["message"].clone()
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                json!({"attempt":7,"ticket":one}),
+                json!({"attempt":8,"ticket":one})
+            ]
+        );
+        assert_eq!(
+            t.projection.persistent[&ADA][2..],
+            [
+                json!({"accepted":replies[0]}),
+                json!({"duplicate":replies[1]}),
+            ]
+        );
     }
     Ok(())
 }
