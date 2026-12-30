@@ -60,3 +60,30 @@ reports the leader's commit index, so Two can claim positions it
 already has on disk. In the longer book the message also carries
 the missing work. The desk saves just the new page. Count claims
 and you would think the empty message repaired two pages.
+
+## What did the leader have to teach?
+
+Freeze the tape immediately after Two restarts at 42, before the
+next message. We know what book we meant to create. Check that
+the leader actually heard enough to establish it. The page we're
+missing shouldn't be the evidence that we're missing a page.
+
+In Multi-Paxos the [desk reader](../src/timed_paxos_account/desks.rs)
+follows one campaign from reservation through the first quorum of
+promises. For each position it needs matching votes from two different
+desks, backed by their saved records and heard by this leader in this
+life. A second copy of one vote won't do. Take full entries from
+position zero up to the first gap. The reader checks the work put
+to a vote, not which customer letter made the desk propose it.
+
+For Raft this particular opening needs only the first term. Zero
+and One vote for Zero. Check their actual logs when One sends a
+successful reply. Credit Zero with that match when it receives the
+reply. In the longer run, stop just before that dispatch: both logs
+already contain the new entry. Advance one row. Neither disk has
+changed, but Zero now has the evidence. It hasn't published yet.
+
+Compare this frozen book with the [checked pages](../tests/support/pages.rs)
+at each desk. Keep every position, including the opening no-op
+in Raft. A replacement leader must earn its own authority; the
+obligation to finish the original book doesn't go away with Zero.

@@ -2,10 +2,11 @@
 #[path = "support/pages.rs"]
 pub mod pages;
 use quorum::{
-    NodeId, Result, Simulator,
+    Incarnation, NodeId, Result, Simulator,
+    multi_paxos::Ballot,
     projection::Tape,
     replay::{self, Mode},
-    scenarios, tape,
+    scenarios, tape, timed_paxos_account,
 };
 use serde_json::{Value, json};
 
@@ -54,18 +55,19 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
     if !short {
         expected.push(ask(2));
     }
-    if alg == "raft" {
+    // Freeze the target before letting the simulator take another step.
+    let target = if alg == "raft" {
         expected = std::iter::once(json!(["noop"]))
             .chain(expected.into_iter().map(|o| json!(["cmd", o])))
             .collect();
-        assert_eq!(raft_target(&cut), expected);
-    }
+        raft_target(&cut)
+    } else {
+        timed_paxos_account::desks(&cut)?.prefix(Ballot(1, ZERO), Incarnation(0))?
+    };
+    assert_eq!(target, expected);
     let opening = pages::entries(&cut).unwrap();
-    assert_eq!(opening[&ZERO], expected);
-    assert_eq!(
-        opening[&TWO],
-        expected[..expected.len() - usize::from(!short)]
-    );
+    assert_eq!(opening[&ZERO], target);
+    assert_eq!(opening[&TWO], target[..target.len() - usize::from(!short)]);
     s.run(94)?;
     if !short && alg == "paxos" {
         s.client_message(ADA, json!({"lookup":ask(2)["name"],"lookup_via":VIA}))?;
@@ -81,11 +83,21 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
         replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
         0
     );
+    if alg == "paxos" {
+        let reading = timed_paxos_account::desks(&t)?;
+        if replace {
+            assert!(reading.prefix(Ballot(1, ZERO), Incarnation(0)).is_err());
+            assert_eq!(
+                reading.prefix(Ballot(1, NodeId(1)), Incarnation(0))?,
+                target
+            );
+        }
+    }
     let books = pages::entries(&t).unwrap();
-    assert_eq!(books[&ZERO], expected);
-    assert_eq!(books[&NodeId(1)], expected);
+    assert_eq!(books[&ZERO], target);
+    assert_eq!(books[&NodeId(1)], target);
     if alg == "raft" || replace || short {
-        assert_eq!(books[&TWO], expected);
+        assert_eq!(books[&TWO], target);
     } else {
         assert_eq!(books[&TWO], opening[&TWO]);
     }
