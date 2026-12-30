@@ -149,3 +149,6 @@ Compare this frozen book with the [checked pages](../tests/support/pages.rs)
 at each desk. Keep every position, including the opening no-op
 in Raft. A replacement leader must earn its own authority; the
 obligation to finish the original book doesn't go away with Zero.
+
+[Can Two say no?](can-two-say-no.md) Give the desk a complete book,
+then let Ada ask about a letter still on the road.

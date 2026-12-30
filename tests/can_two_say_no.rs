@@ -281,28 +281,7 @@ fn a_letter_can_overtake_a_true_answer() -> Result<()> {
     for protocol in ["paxos", "raft"] {
         let mut notebook = None;
         for release in [36, 48] {
-            let mut h = scenarios::header(&format!("come-back-{protocol}-held"))?;
-            h.scenario = format!("overtake-{protocol}-{release}");
-            let mut s = Simulator::timed(h, Box::new(std::io::sink()), scenarios::timed_factory)?;
-            s.spawn_all()?;
-            s.run(26)?;
-            s.partition(ADA, ZERO, release - 26)?;
-            s.client_message(ADA, order(1))?;
-            s.run(30)?;
-            s.client_message(ADA, json!({"lookup":name(1),"lookup_via":VIA}))?;
-            s.run(33)?;
-            s.partition(VIA, ADA, 11)?;
-            // Same two delivery times to Ada. Move only the
-            // original submission across the answer to her lookup.
-            s.partition(ZERO, ADA, 22)?;
-            s.run(60)?;
-            s.finalize("horizon")?;
-            let t = Tape::read(&tape::encode(s.rows()))?;
-            assert_eq!(
-                replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
-                0
-            );
-            pages::check(&t).unwrap();
+            let t = overtake(protocol, release, None)?;
             let request = json!({"attempt":7,"submit":order(1)});
             let unknown = json!({"attempt":8,"unknown":name(1)});
             let ticket = json!({"number":1,"order":order(1)});
@@ -323,17 +302,7 @@ fn a_letter_can_overtake_a_true_answer() -> Result<()> {
             assert_eq!(t.rows[office].when, 33);
             assert_eq!(t.rows[counter].when, 44);
             assert_eq!(t.rows[dispatch(ADA, ZERO, &request)].when, release);
-            let notes = t
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.what == "result"
-                        && r.why == "save"
-                        && r.fields["node"] == ADA.0
-                        && r.fields["outcome"] == "fulfilled"
-                })
-                .map(|r| (r.when, r.fields["record"].clone()))
-                .collect::<Vec<_>>();
+            let notes = notebook_entries(&t);
             assert_eq!(
                 notes[2..],
                 [
@@ -365,6 +334,116 @@ fn a_letter_can_overtake_a_true_answer() -> Result<()> {
                 for desk in [ZERO, ONE, TWO] {
                     assert_eq!(books[&desk], expected);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn overtake(protocol: &str, release: u64, prompt: Option<Value>) -> Result<Tape> {
+    let mut h = scenarios::header(&format!("come-back-{protocol}-held"))?;
+    h.scenario = format!("overtake-{protocol}-{release}");
+    let mut s = Simulator::timed(h, Box::new(std::io::sink()), scenarios::timed_factory)?;
+    s.spawn_all()?;
+    s.run(26)?;
+    s.partition(ADA, ZERO, release - 26)?;
+    s.client_message(ADA, order(1))?;
+    s.run(30)?;
+    s.client_message(ADA, json!({"lookup":name(1),"lookup_via":VIA}))?;
+    s.run(33)?;
+    s.partition(VIA, ADA, 11)?;
+    // Same two delivery times to Ada. Move only the
+    // original submission across the answer to her lookup.
+    s.partition(ZERO, ADA, 22)?;
+    s.run(44)?;
+    if let Some(prompt) = prompt {
+        s.client_message(ADA, prompt)?;
+    }
+    s.run(60)?;
+    s.finalize("horizon")?;
+    let t = Tape::read(&tape::encode(s.rows()))?;
+    assert_eq!(
+        replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
+        0
+    );
+    pages::check(&t).unwrap();
+
+    Ok(t)
+}
+
+fn notebook_entries(t: &Tape) -> Vec<(u64, Value)> {
+    t.rows
+        .iter()
+        .filter(|r| {
+            r.what == "result"
+                && r.why == "save"
+                && r.fields["node"] == ADA.0
+                && r.fields["outcome"] == "fulfilled"
+        })
+        .map(|r| (r.when, r.fields["record"].clone()))
+        .collect::<Vec<_>>()
+}
+
+// The service sees names, not wants. A repeat can buy another
+// position in the log without buying another place in line.
+#[test]
+fn one_want() -> Result<()> {
+    let opening = [
+        (26, json!({"asked":{"attempt":7,"submit":order(1)}})),
+        (
+            30,
+            json!({"checking":{"attempt":8,"lookup":name(1),"via":VIA}}),
+        ),
+        (44, json!({"unknown":{"attempt":8,"unknown":name(1)}})),
+    ];
+    for n in [1, 2] {
+        for protocol in ["paxos", "raft"] {
+            for release in [36, 48] {
+                let prompt = if n == 1 {
+                    json!({"retry":order(1),"at":ZERO})
+                } else {
+                    order(2)
+                };
+                let t = overtake(protocol, release, Some(prompt))?;
+                let notes = notebook_entries(&t);
+                assert_eq!(notes[..3], opening);
+                let request = json!({"attempt":9,"submit":order(n)});
+                let action = if n == 1 {
+                    json!({"retrying":{"at":ZERO,"request":request}})
+                } else {
+                    json!({"asked":request})
+                };
+                assert_eq!(notes[3], (44, action));
+                let first = json!({"number":1,"order":order(1)});
+                let second = if n == 1 {
+                    json!({"duplicate":{"attempt":9,"ticket":first}})
+                } else {
+                    json!({"accepted":{"attempt":9,"ticket":{"number":2,"order":order(2)}}})
+                };
+                assert_eq!(
+                    notes[4..],
+                    [
+                        (55, json!({"accepted":{"attempt":7,"ticket":first}})),
+                        (55, second)
+                    ]
+                );
+                let books = pages::entries(&t).unwrap();
+                let mut jobs = vec![order(1)];
+                if n == 2 || release == 48 {
+                    jobs.push(order(n));
+                }
+                let mut expected = jobs.clone();
+                if protocol == "raft" {
+                    expected = vec![json!(["noop"])];
+                    expected.extend(jobs.iter().map(|job| json!(["cmd", job])));
+                }
+                for desk in [ZERO, ONE, TWO] {
+                    assert_eq!(books[&desk], expected);
+                }
+                println!(
+                    "{protocol}: A1 arrived at {release}. Ada sent A{n} at 44. Job pages: {}. Tickets: {n}.",
+                    jobs.len()
+                );
             }
         }
     }
