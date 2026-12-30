@@ -273,3 +273,100 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
     }
     Ok(())
 }
+
+// Even an observer with all the books and all the disks at the
+// instant of lookup couldn't promise Ada that no ticket will issue.
+#[test]
+fn a_letter_can_overtake_a_true_answer() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let mut notebook = None;
+        for release in [36, 48] {
+            let mut h = scenarios::header(&format!("come-back-{protocol}-held"))?;
+            h.scenario = format!("overtake-{protocol}-{release}");
+            let mut s = Simulator::timed(h, Box::new(std::io::sink()), scenarios::timed_factory)?;
+            s.spawn_all()?;
+            s.run(26)?;
+            s.partition(ADA, ZERO, release - 26)?;
+            s.client_message(ADA, order(1))?;
+            s.run(30)?;
+            s.client_message(ADA, json!({"lookup":name(1),"lookup_via":VIA}))?;
+            s.run(33)?;
+            s.partition(VIA, ADA, 11)?;
+            // Same two delivery times to Ada. Move only the
+            // original submission across the answer to her lookup.
+            s.partition(ZERO, ADA, 22)?;
+            s.run(60)?;
+            s.finalize("horizon")?;
+            let t = Tape::read(&tape::encode(s.rows()))?;
+            assert_eq!(
+                replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
+                0
+            );
+            pages::check(&t).unwrap();
+            let request = json!({"attempt":7,"submit":order(1)});
+            let unknown = json!({"attempt":8,"unknown":name(1)});
+            let ticket = json!({"number":1,"order":order(1)});
+            let dispatch = |from: NodeId, to: NodeId, message: &Value| {
+                t.rows
+                    .iter()
+                    .position(|r| {
+                        r.what == "dispatch"
+                            && r.why == "message"
+                            && r.fields["from"] == from.0
+                            && r.fields["to"] == to.0
+                            && &r.fields["message"] == message
+                    })
+                    .unwrap()
+            };
+            let office = dispatch(ZERO, VIA, &unknown);
+            let counter = dispatch(VIA, ADA, &unknown);
+            assert_eq!(t.rows[office].when, 33);
+            assert_eq!(t.rows[counter].when, 44);
+            assert_eq!(t.rows[dispatch(ADA, ZERO, &request)].when, release);
+            let notes = t
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.what == "result"
+                        && r.why == "save"
+                        && r.fields["node"] == ADA.0
+                        && r.fields["outcome"] == "fulfilled"
+                })
+                .map(|r| (r.when, r.fields["record"].clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                notes[2..],
+                [
+                    (44, json!({"unknown":unknown})),
+                    (55, json!({"accepted":{"attempt":7,"ticket":ticket}})),
+                ]
+            );
+            if let Some(other) = notebook {
+                assert_eq!(notes, other);
+            }
+            notebook = Some(notes);
+            // Before either submission arrives, no desk has the
+            // order. At 44 all three have published it, or none has.
+            for k in [office, counter] {
+                let tick = t.rows[k].when;
+                let prefix = Tape::read(&tape::encode(&t.rows[..k]))?;
+                let books = pages::entries(&prefix).unwrap();
+                let mut expected = vec![];
+                if protocol == "raft" {
+                    expected.push(json!(["noop"]));
+                }
+                if release < tick {
+                    expected.push(if protocol == "raft" {
+                        json!(["cmd", order(1)])
+                    } else {
+                        order(1)
+                    });
+                }
+                for desk in [ZERO, ONE, TWO] {
+                    assert_eq!(books[&desk], expected);
+                }
+            }
+        }
+    }
+    Ok(())
+}
