@@ -1,6 +1,10 @@
 //! Can they give it away?
 //! Zero and One elect Zero. After the cut, can an empty Two lead One?
 //! The membership never changes. Each bag knows only its two live desks.
+#[path = "survivors/fold.rs"]
+mod fold;
+#[path = "survivors/fold_read.rs"]
+mod fold_read;
 #[path = "support/letters.rs"]
 mod letters;
 #[path = "support/live.rs"]
@@ -177,6 +181,17 @@ fn can_they_give_it_away() {
     paxos(&root.join("paxos"));
     read::contrasts(&root);
     if std::env::var_os("KEEP_SURVIVORS").is_none() {
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn whose_file_do_you_open() {
+    let root = live::directory("fold");
+    println!("Journals: {}", root.display());
+    fold::play(&root);
+    fold_read::compare(&root);
+    if std::env::var_os("KEEP_FOLD").is_none() {
         fs::remove_dir_all(root).unwrap();
     }
 }
