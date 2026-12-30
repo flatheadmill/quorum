@@ -23,6 +23,45 @@ fn order(n: u64) -> Value {
     json!({"name":name(n),"work":"regular"})
 }
 
+fn finish(mut s: Simulator) -> Result<Tape> {
+    s.finalize("horizon")?;
+    let t = Tape::read(&tape::encode(s.rows()))?;
+    assert_eq!(
+        replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
+        0
+    );
+    pages::check(&t).unwrap();
+    Ok(t)
+}
+
+fn saved(t: &Tape, node: NodeId, when: u64, record: Value) -> u64 {
+    t.rows
+        .iter()
+        .find(|r| {
+            r.when == when
+                && r.what == "result"
+                && r.why == "save"
+                && r.fields["node"] == node.0
+                && r.fields["outcome"] == "fulfilled"
+                && r.fields["record"] == record
+        })
+        .unwrap()
+        .seq
+}
+
+fn dispatch(t: &Tape, from: NodeId, to: NodeId, message: &Value) -> usize {
+    t.rows
+        .iter()
+        .position(|r| {
+            r.what == "dispatch"
+                && r.why == "message"
+                && r.fields["from"] == from.0
+                && r.fields["to"] == to.0
+                && &r.fields["message"] == message
+        })
+        .unwrap()
+}
+
 fn film(protocol: &str, held: bool) -> Result<Tape> {
     let desk = TWO;
     let mut h = scenarios::header(&format!("come-back-{protocol}-held"))?;
@@ -74,60 +113,52 @@ fn film(protocol: &str, held: bool) -> Result<Tape> {
     s.run(60)?;
     s.client_message(ADA, lookup(2))?;
     s.run(70)?;
-    s.finalize("horizon")?;
-    let t = Tape::read(&tape::encode(s.rows()))?;
-    assert_eq!(
-        replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
-        0
-    );
-    pages::check(&t).unwrap();
-    let at = |tick, node: NodeId, record: Value| {
-        t.rows.iter().any(|r| {
-            r.when == tick
-                && r.what == "result"
-                && r.why == "save"
-                && r.fields["node"] == node.0
-                && r.fields["record"] == record
-        })
-    };
+    let t = finish(s)?;
     let ticket = |number, n| json!({"number":number,"order":order(n)});
-    assert!(at(
-        50,
+    saved(
+        &t,
         ADA,
-        json!({"duplicate":{"attempt":9,"ticket":ticket(1,1)}})
-    ));
-    assert!(at(
         50,
+        json!({"duplicate":{"attempt":9,"ticket":ticket(1,1)}}),
+    );
+    saved(
+        &t,
         ADA,
-        json!({"unknown":{"attempt":10,"unknown":name(2)}})
-    ));
+        50,
+        json!({"unknown":{"attempt":10,"unknown":name(2)}}),
+    );
     if held {
-        assert!(at(
-            42,
+        saved(
+            &t,
             bob,
-            json!({"accepted":{"attempt":7,"ticket":{"number":2,"order":{"name":{"customer":"Bob","order":1},"work":"regular"}}}})
-        ));
-        assert!(at(
-            64,
-            ADA,
-            json!({"unknown":{"attempt":11,"unknown":name(2)}})
-        ));
-        assert!(at(
-            66,
-            ADA,
-            json!({"accepted":{"attempt":8,"ticket":ticket(3,2)}})
-        ));
-    } else {
-        assert!(at(
             42,
+            json!({"accepted":{"attempt":7,"ticket":{"number":2,"order":{"name":{"customer":"Bob","order":1},"work":"regular"}}}}),
+        );
+        saved(
+            &t,
             ADA,
-            json!({"accepted":{"attempt":8,"ticket":ticket(2,2)}})
-        ));
-        assert!(at(
             64,
+            json!({"unknown":{"attempt":11,"unknown":name(2)}}),
+        );
+        saved(
+            &t,
             ADA,
-            json!({"duplicate":{"attempt":11,"ticket":ticket(2,2)}})
-        ));
+            66,
+            json!({"accepted":{"attempt":8,"ticket":ticket(3,2)}}),
+        );
+    } else {
+        saved(
+            &t,
+            ADA,
+            42,
+            json!({"accepted":{"attempt":8,"ticket":ticket(2,2)}}),
+        );
+        saved(
+            &t,
+            ADA,
+            64,
+            json!({"duplicate":{"attempt":11,"ticket":ticket(2,2)}}),
+        );
     }
     let k = t.rows.partition_point(|r| r.when <= 38);
     let opening = Tape::read(&tape::encode(&t.rows[..k]))?;
@@ -202,12 +233,7 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
             s.client_message(ADA, json!({"lookup":name(1),"lookup_via":via}))?;
         }
         s.run(105)?;
-        s.finalize("horizon")?;
-        let t = Tape::read(&tape::encode(s.rows()))?;
-        assert_eq!(
-            replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
-            0
-        );
+        let t = finish(s)?;
         let end = t.rows.partition_point(|r| r.when <= 35);
         let books = pages::entries(&Tape::read(&tape::encode(&t.rows[..end]))?).unwrap();
         let ticket = json!({"number":1,"order":order(1)});
@@ -222,21 +248,19 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
                 json!({"record":"tagged_log_append","term":1,"entry":["cmd",order(1)]}),
             )
         };
-        let saved = |node: NodeId, when, record: Value| {
-            t.rows
-                .iter()
-                .find(|r| {
-                    r.when == when
-                        && r.what == "result"
-                        && r.why == "save"
-                        && r.fields["node"] == node.0
-                        && r.fields["outcome"] == "fulfilled"
-                        && r.fields["record"] == record
-                })
-                .unwrap()
-                .seq
-        };
-        let receipt = saved(ADA, 30, json!({"accepted":{"attempt":7,"ticket":ticket}}));
+        let mut leader = opening.clone();
+        leader.push(if protocol == "raft" {
+            json!(["cmd", order(1)])
+        } else {
+            order(1)
+        });
+        assert_eq!(books[&ZERO], leader);
+        let receipt = saved(
+            &t,
+            ADA,
+            30,
+            json!({"accepted":{"attempt":7,"ticket":ticket}}),
+        );
         assert!(
             t.rows
                 .iter()
@@ -245,8 +269,9 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
         let later = pages::entries(&t).unwrap();
         for (desk, via, attempt) in [(ONE, VIA, 8), (TWO, NodeId(5), 9)] {
             assert_eq!(books[&desk], opening);
-            assert!(saved(desk, 28, json!({"protocol":vote})) < receipt);
+            assert!(saved(&t, desk, 28, json!({"protocol":vote})) < receipt);
             let checking = saved(
+                &t,
                 ADA,
                 30,
                 json!({"checking":{"attempt":attempt,"lookup":name(1),"via":via}}),
@@ -259,12 +284,14 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
                 && r.fields["from"] == via.0
                 && r.fields["message"] == json!({"attempt":attempt,"lookup":name(1),"via":via})));
             saved(
+                &t,
                 ADA,
                 34,
                 json!({"unknown":{"attempt":attempt,"unknown":name(1)}}),
             );
             assert!(later[&desk].starts_with(&books[&ZERO]));
             saved(
+                &t,
                 ADA,
                 104,
                 json!({"duplicate":{"attempt":attempt+2,"ticket":ticket}}),
@@ -274,7 +301,7 @@ fn a_majority_of_books_can_be_behind() -> Result<()> {
     Ok(())
 }
 
-// Even an observer with all the books and all the disks at the
+// Even an observer with all three desks’ disks at the
 // instant of lookup couldn't promise Ada that no ticket will issue.
 #[test]
 fn a_letter_can_overtake_a_true_answer() -> Result<()> {
@@ -282,26 +309,23 @@ fn a_letter_can_overtake_a_true_answer() -> Result<()> {
         let mut notebook = None;
         for release in [36, 48] {
             let t = overtake(protocol, release, None)?;
-            let request = json!({"attempt":7,"submit":order(1)});
             let unknown = json!({"attempt":8,"unknown":name(1)});
             let ticket = json!({"number":1,"order":order(1)});
-            let dispatch = |from: NodeId, to: NodeId, message: &Value| {
-                t.rows
-                    .iter()
-                    .position(|r| {
-                        r.what == "dispatch"
-                            && r.why == "message"
-                            && r.fields["from"] == from.0
-                            && r.fields["to"] == to.0
-                            && &r.fields["message"] == message
-                    })
-                    .unwrap()
-            };
-            let office = dispatch(ZERO, VIA, &unknown);
-            let counter = dispatch(VIA, ADA, &unknown);
+            let office = dispatch(&t, ZERO, VIA, &unknown);
+            // The lookup reaches Zero, but no desk has written
+            // anything since before Ada sent the job.
+            let start = t.rows.partition_point(|r| r.when < 26);
+            let before = Tape::read(&tape::encode(&t.rows[..start]))?;
+            let now = Tape::read(&tape::encode(&t.rows[..office]))?;
+            for desk in [ZERO, ONE, TWO] {
+                assert_eq!(
+                    before.projection.persistent[&desk],
+                    now.projection.persistent[&desk]
+                );
+            }
+            let counter = dispatch(&t, VIA, ADA, &unknown);
             assert_eq!(t.rows[office].when, 33);
             assert_eq!(t.rows[counter].when, 44);
-            assert_eq!(t.rows[dispatch(ADA, ZERO, &request)].when, release);
             let notes = notebook_entries(&t);
             assert_eq!(
                 notes[2..],
@@ -360,13 +384,10 @@ fn overtake(protocol: &str, release: u64, prompt: Option<Value>) -> Result<Tape>
         s.client_message(ADA, prompt)?;
     }
     s.run(60)?;
-    s.finalize("horizon")?;
-    let t = Tape::read(&tape::encode(s.rows()))?;
-    assert_eq!(
-        replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
-        0
-    );
-    pages::check(&t).unwrap();
+    let t = finish(s)?;
+    let submit = json!({"attempt":7,"submit":order(1)});
+    let first = dispatch(&t, ADA, ZERO, &submit);
+    assert_eq!(t.rows[first].when, release);
 
     Ok(t)
 }
@@ -405,7 +426,10 @@ fn one_want() -> Result<()> {
                     order(2)
                 };
                 let t = overtake(protocol, release, Some(prompt))?;
+                let next = dispatch(&t, ADA, ZERO, &json!({"attempt":9,"submit":order(n)}));
+                assert_eq!(t.rows[next].when, release.max(45));
                 let notes = notebook_entries(&t);
+
                 assert_eq!(notes[..3], opening);
                 let request = json!({"attempt":9,"submit":order(n)});
                 let action = if n == 1 {
@@ -428,6 +452,30 @@ fn one_want() -> Result<()> {
                     ]
                 );
                 let books = pages::entries(&t).unwrap();
+                if n == 1 && release == 48 {
+                    // Both waiters are satisfied by the first page.
+                    let slot = u64::from(protocol == "raft");
+                    let page = |slot| {
+                        saved(
+                            &t,
+                            ZERO,
+                            50,
+                            json!({"published":{"slot":slot,"ticket":first}}),
+                        )
+                    };
+                    let before = page(slot);
+                    let after = page(slot + 1);
+                    for attempt in [7, 9] {
+                        assert!(t.rows.iter().any(|r| before < r.seq
+                            && r.seq < after
+                            && r.what == "result"
+                            && r.why == "send"
+                            && r.fields["outcome"] == "fulfilled"
+                            && r.fields["node"] == ZERO.0
+                            && r.fields["to"] == ADA.0
+                            && r.fields["message"] == json!({"attempt":attempt,"ticket":first})));
+                    }
+                }
                 let mut jobs = vec![order(1)];
                 if n == 2 || release == 48 {
                     jobs.push(order(n));

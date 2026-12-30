@@ -23,7 +23,10 @@ has ticket two by 42.
 Ada asks Two about both her orders. It knows her first ticket
 and says Unknown for the second order. It says that even in the
 run where Ada is holding ticket two. Swap whose letter we held
-and *every input* to Two through 54 stays the same.
+and *every input* to Two through 54 stays the same. Reopen the
+roads and ask again. At 64 Ada gets a copy of ticket two in one
+run and Unknown in the other. Her held order earns ticket three
+two ticks later.
 
 ## Ask a majority
 
@@ -48,14 +51,15 @@ original ticket. Nobody had to place another order.
 ## Read every book
 
 Back to the notebook at the top. This time the office asks Zero
-itself. Even if you could see every disk at 33, when the answer
-gets back to the office, you wouldn't find the order. It's still
+itself. Search all three desks’ disks at 33, when the answer
+reaches the office. You won’t find the job. Ada has written it
+down, and Zero has heard the name, but the submission is still
 on the road. Hold the answer until 44.
 
 * Let the order arrive at 36. By the time Ada hears Unknown,
   all three desks have published her ticket.
 * Let it arrive at 48. When Ada hears Unknown, none has even
-  seen the order.
+  received the submission.
 
 Hold the ticket until 55 in both runs. Even if you read Ada's
 notebook to the end, you can't tell which run you were in.
@@ -68,9 +72,16 @@ notebook to the end, you can't tell which run you were in.
 | A2, regular | Two job pages, two tickets | Two job pages, two tickets |
 
 With A1 the retry either finds the ticket already issued or
-reaches Zero alongside the original. In the latter case both
-orders get a place in the log. The second page repeats the
-first ticket. Ada receives two copies of ticket one either way.
+reaches Zero alongside the original. In the latter case the same
+job appears twice in the log. Watch Zero at 50:
+
+    Publish ticket one.
+    Send ticket one to Ada for attempt 7.
+    Send ticket one to Ada for attempt 9.
+    Publish a second page repeating ticket one.
+
+The extra page didn’t buy the extra answer. Both replies were
+already on the road.
 
 With A2 she receives tickets one and two. How was the service
 supposed to know she only wanted one job?
