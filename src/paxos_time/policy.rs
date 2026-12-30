@@ -1,4 +1,4 @@
-use super::wire::{Ballot, Config, Message, Message::*, Record, Report};
+use super::wire::{Ballot, Config, Message, Message::*, Pull, Record, Report};
 use crate::{
     Context, NodeId, Result, Slot,
     duties::Publication,
@@ -98,6 +98,40 @@ struct Pending {
     votes: BTreeSet<NodeId>,
 }
 
+// The next slot to allocate may be beyond a hole. Advertise only
+// the prefix for which this campaign has heard matching majorities.
+#[derive(Default)]
+struct Decisions {
+    len: u64,
+    beyond: BTreeSet<Slot>,
+}
+impl Decisions {
+    fn add(&mut self, slot: Slot) {
+        self.beyond.insert(slot);
+        while self.beyond.remove(&Slot(self.len)) {
+            self.len = self.len.checked_add(1).expect("decision prefix exhausted");
+        }
+    }
+}
+
+fn pulse(ctx: &mut Context, peers: &[NodeId], ballot: Ballot, decisions: Option<&Decisions>) {
+    if let Some(d) = decisions {
+        for &peer in peers {
+            if peer != ctx.node_id {
+                ctx.send(
+                    peer,
+                    Pull::Heartbeat {
+                        ballot,
+                        prefix_len: d.len,
+                    },
+                );
+            }
+        }
+    } else {
+        testify(ctx, peers, Heartbeat { ballot });
+    }
+}
+
 enum Phase {
     Dormant,   // before Start or not a proposer
     Exhausted, // still queues clients, but has no successor
@@ -114,6 +148,7 @@ enum Phase {
         retry: Option<LocalTime>,
         next: Option<Slot>,
         pending: BTreeMap<Slot, Pending>,
+        decisions: Option<Decisions>,
     },
 }
 impl Phase {
@@ -139,6 +174,8 @@ pub(super) struct Paxos {
     cfg: Config,
     acceptor: Acceptor,
     learned: BTreeMap<Slot, Value>,
+    // A recovered page saves a question. It never authorizes an answer.
+    pub(super) first_missing: Option<Slot>,
     phase: Phase,
     issued: Option<u64>,
     seen: Option<Ballot>,
@@ -207,6 +244,7 @@ impl Paxos {
             waiting: VecDeque::new(),
             allocated: None,
             learned: BTreeMap::new(),
+            first_missing: None,
             publication: Publication::default(),
         })
     }
@@ -294,6 +332,7 @@ impl Paxos {
             Phase::Ready {
                 ballot,
                 heartbeat,
+                decisions,
                 retry,
                 pending,
                 ..
@@ -316,7 +355,7 @@ impl Paxos {
                     *retry = Some(later(now, 8));
                 }
                 if *heartbeat <= now {
-                    testify(ctx, &c.proposers, Heartbeat { ballot: *ballot });
+                    pulse(ctx, &c.proposers, *ballot, decisions.as_ref());
                     *heartbeat = later(now, 4);
                 }
             }
@@ -416,14 +455,16 @@ impl Paxos {
             Some(s) => s.0.checked_add(1).map(Slot),
             None => Some(self.cfg.from_slot),
         };
+        let decisions = self.first_missing.map(|_| Decisions::default());
+        pulse(ctx, &self.cfg.proposers, b, decisions.as_ref());
         self.phase = Phase::Ready {
+            decisions,
             ballot: b,
             heartbeat: later(now, 4),
             retry: None,
             next,
             pending: BTreeMap::new(),
         };
-        testify(ctx, &self.cfg.proposers, Heartbeat { ballot: b });
         for (slot, value) in adopted {
             self.issue(ctx, now, slot, value);
         }
@@ -437,6 +478,48 @@ impl Paxos {
             ctx.commit(slot, value);
         }
     }
+    fn pull(&mut self, ctx: &mut Context, now: LocalTime, from: NodeId, m: Pull) {
+        match m {
+            Pull::Heartbeat { ballot, prefix_len }
+                if from != self.id
+                    && from == ballot.1
+                    && ballot.0 >= self.cfg.initial_round
+                    && self.cfg.proposers.contains(&from) =>
+            {
+                self.evidence(now, ballot, true);
+                let gap = self.first_missing.as_mut().expect("pull desk");
+                while self.learned.contains_key(gap) {
+                    gap.0 = gap.0.checked_add(1).expect("learner prefix exhausted");
+                }
+                // A lost question needs no timer of its own. The next
+                // heartbeat will ask again if the gap is still there.
+                if gap.0 < prefix_len {
+                    ctx.send(from, Pull::Ask { ballot, slot: *gap });
+                }
+            }
+            Pull::Ask { ballot, slot } if from != self.id && self.cfg.learners.contains(&from) => {
+                if let Phase::Ready {
+                    ballot: active,
+                    decisions: Some(d),
+                    ..
+                } = &self.phase
+                    && *active == ballot
+                    && slot.0 < d.len
+                {
+                    ctx.send(
+                        from,
+                        Chosen {
+                            ballot,
+                            slot,
+                            value: self.learned[&slot].clone(),
+                        },
+                    );
+                }
+            }
+            _ => (),
+        }
+    }
+
     fn peer(&mut self, ctx: &mut Context, now: LocalTime, from: NodeId, m: Message) {
         let suffix = self.cfg.from_slot;
         let valid = |b: Ballot| b.0 >= self.cfg.initial_round && self.cfg.proposers.contains(&b.1);
@@ -486,6 +569,7 @@ impl Paxos {
             } if voter => {
                 if let Phase::Ready {
                     ballot: active,
+                    decisions,
                     pending,
                     retry,
                     ..
@@ -499,6 +583,10 @@ impl Paxos {
                     pending.remove(&slot);
                     if pending.is_empty() {
                         *retry = None;
+                    }
+                    // A different ballot may have taught us the value already.
+                    if let Some(d) = decisions {
+                        d.add(slot);
                     }
                     self.learn(ctx, slot, &value);
                     broadcast(
@@ -542,7 +630,13 @@ impl Node for Paxos {
                 self.allocate(ctx, now);
             }
             Event::Message { from, payload } => {
-                if let Ok(m) = Message::deserialize(payload) {
+                if self.first_missing.is_some()
+                    && let Ok(m) = Pull::deserialize(payload)
+                {
+                    self.pull(ctx, now, *from, m);
+                } else if let Ok(m) = Message::deserialize(payload)
+                    && !(self.first_missing.is_some() && matches!(m, Heartbeat { .. }))
+                {
                     self.peer(ctx, now, *from, m);
                 }
             }

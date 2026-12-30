@@ -2,6 +2,18 @@
 
     cargo test --locked --offline --test missing_page -- --nocapture
 
+Two asks for slot 0 at 32. Two letters arrive at 34. The first
+carries the decision for slot 1. Two can record the decision but
+can't yet number the order. The second letter answers the question
+about slot 0. On that turn Two saves **both** pages. Both lookups
+now return ticket two, whether or not we restart either desk at
+40. Take One away and Two now publishes all 32 pages below.
+
+## Before the repair
+
+[Run the old schedule at 22b5747](https://github.com/flatheadmill/quorum/blob/22b5747/tests/missing_page.rs)
+to see why [the quiet desk](quiet-desk.md) needs to ask.
+
 Multi-Paxos desk Two votes for Ada's first order, then misses the
 decision while it's down. It comes back in time to vote for the
 second order and learn the decision for slot 1. Ada already has both
@@ -34,7 +46,7 @@ it has lost the pending decision for slot 1. Learning slot 0 buys
 just the first page. Another message in the same tick buys the
 second. Its two votes survived either way.
 
-## The indispensable voter
+### The indispensable voter before repair
 
 Try keeping Zero healthy but taking One down at 40. Now every
 new decision needs Two's vote. Give Zero thirty more orders.
@@ -43,7 +55,7 @@ Ada collects tickets 1 through 32. Two has voted for all 32
 orders under the same ballot, learned 31 decisions and published
 **zero** pages. It still answers Unknown for the second order.
 
-In the [timed proposer](../src/paxos_time/policy.rs), a majority
+In the [original timed proposer](https://github.com/flatheadmill/quorum/blob/22b5747/src/paxos_time/policy.rs), a majority
 removes the slot from the retry list. Chosen goes out once.
 Heartbeats carry a ballot, not a position in the book. New work
 doesn't put that old slot back on the list. The missing page

@@ -3,6 +3,7 @@
 //! proposal at an actual Accept Send. A real decision need not be
 //! an authorized order, or have reached anyone's book.
 use super::*;
+use crate::paxos_time::wire::Pull;
 use Message::*;
 
 #[cfg(test)]
@@ -25,22 +26,25 @@ impl Desks {
             .get(&ballot.1)
             .filter(|c| c.ballot == ballot && c.reservation.life == life && c.ready())
             .ok_or("no such live, ready campaign")?;
-        let mut entries = vec![];
-        for (&slot, p) in &c.slots {
-            if slot.0 != entries.len() as u64 || p.heard.len() < QUORUM {
-                break;
-            }
-            entries.push(p.value.clone());
-        }
-        Ok(entries)
+        Ok(c.slots
+            .values()
+            .take(c.prefix_len())
+            .map(|p| p.value.clone())
+            .collect())
     }
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DeskSave {
-    Published(serde::de::IgnoredAny),
+    Published { slot: Slot },
     Protocol(Record),
+}
+
+struct Question {
+    from: NodeId,
+    ballot: Ballot,
+    slot: Slot,
 }
 
 struct SlotVotes {
@@ -57,6 +61,17 @@ struct Campaign {
 }
 
 impl Campaign {
+    fn prefix_len(&self) -> usize {
+        let mut len = 0;
+        for (&slot, p) in &self.slots {
+            if slot.0 != len as u64 || p.heard.len() < QUORUM {
+                break;
+            }
+            len += 1;
+        }
+        len
+    }
+
     fn ready(&self) -> bool {
         self.promises.len() == QUORUM
     }
@@ -129,6 +144,9 @@ impl Campaign {
 
 #[derive(Default)]
 struct Reader {
+    pull: bool,
+    published: BTreeMap<NodeId, u64>,
+    questions: BTreeMap<MessageId, Question>,
     disks: BTreeMap<NodeId, Durable>,
     active: BTreeMap<NodeId, Campaign>,
     packets: BTreeMap<MessageId, Packet>,
@@ -258,8 +276,42 @@ impl Reader {
         }
     }
 
+    fn ask(&mut self, id: MessageId, to: NodeId, q: Question, parent: &Event) -> Result<()> {
+        let Pull::Heartbeat { ballot, prefix_len } = parent.get("message")? else {
+            return Err("Ask without heartbeat".into());
+        };
+        if q.ballot != ballot
+            || to != ballot.1
+            || to == q.from
+            || parent.get::<NodeId>("from")? != to
+            || q.slot.0 >= prefix_len
+            || q.slot.0 != self.published.get(&q.from).copied().unwrap_or(0)
+        {
+            return Err("Ask not for first missing position under this hint".into());
+        }
+        self.questions.insert(id, q);
+        Ok(())
+    }
+
     fn send(&mut self, r: &Event, s: Site, to: NodeId, parent: &Event) -> Result<()> {
-        let m: Message = r.get("message")?;
+        // A hint explains a question, never a vote or a claim. Keep
+        // the two heartbeat grammars disjoint, including at length zero.
+        let m = match r.get::<Message>("message") {
+            Ok(Heartbeat { .. }) if self.pull => return Err("heartbeat without prefix_len".into()),
+            Ok(m) => m,
+            Err(_) if self.pull => match r.get::<Pull>("message")? {
+                Pull::Heartbeat { ballot, .. } => Heartbeat { ballot },
+                Pull::Ask { ballot, slot } => {
+                    let q = Question {
+                        from: s.node,
+                        ballot,
+                        slot,
+                    };
+                    return self.ask(r.get("message_id")?, to, q, parent);
+                }
+            },
+            Err(e) => return Err(e),
+        };
         let (responding_to, backing) = match &m {
             Promise { .. } | Accepted { .. } | Nack { .. } => {
                 let id = parent.get("message_id")?;
@@ -270,7 +322,27 @@ impl Reader {
                     .active
                     .get_mut(&s.node)
                     .ok_or("send without campaign")?;
-                (None, c.send(&m)?)
+                let support = c.send(&m)?;
+                // Projection binds parent_input_id to this dispatch and
+                // its message ID to the exact prior Send. Two identical
+                // Chosens can be a broadcast and a reply in one tick.
+                if let Chosen { ballot, slot, .. } = m {
+                    let id = parent.get("message_id")?;
+                    if let Some(q) = self.questions.remove(&id) {
+                        if q.from != to
+                            || q.ballot != ballot
+                            || q.slot != slot
+                            || slot.0 >= c.prefix_len() as u64
+                        {
+                            return Err("Chosen does not answer this Ask".into());
+                        }
+                    } else if Site::dispatch(parent)? != support {
+                        return Err("Chosen neither broadcast nor reply".into());
+                    }
+                    (Some(id), support)
+                } else {
+                    (None, support)
+                }
             }
         };
         self.packets.insert(
@@ -289,6 +361,9 @@ impl Reader {
     }
 
     fn hear(&mut self, s: Site, id: MessageId) -> Result<()> {
+        if self.questions.contains_key(&id) {
+            return Ok(());
+        }
         self.packets.get_mut(&id).ok_or("no public Send")?.delivered = Some(s);
         let Some(c) = self.active.get_mut(&s.node) else {
             return Ok(());
@@ -384,11 +459,16 @@ impl Reader {
                 }
                 let parent = &t.rows[t.projection.input_lines[&s.input] - 1];
                 match r.why.as_str() {
-                    "save" => {
-                        if let DeskSave::Protocol(record) = r.get("record")? {
-                            self.save(s, record, parent)?;
+                    "save" => match r.get("record")? {
+                        DeskSave::Protocol(record) => self.save(s, record, parent)?,
+                        DeskSave::Published { slot } => {
+                            let next = self.published.entry(s.node).or_default();
+                            if slot.0 != *next {
+                                return Err("noncontiguous publication".into());
+                            }
+                            *next += 1;
                         }
-                    }
+                    },
                     "send" if members.contains(&r.get("to")?) => {
                         self.send(r, s, r.get("to")?, parent)?
                     }
@@ -411,12 +491,20 @@ impl Reader {
 pub fn read(t: &Tape) -> Result<Desks> {
     let h = t.projection.header.as_ref().ok_or("missing header")?;
     // Fix roles, membership and slot origin, not the roads or office.
-    let expected = cases::header("P.cold.0000")?;
+    let mut expected = cases::header("P.cold.0000")?;
     let desks: Vec<_> = h
         .nodes
         .iter()
         .filter(|n| n.algorithm == crate::tickets::DESK)
         .collect();
+    let pull = desks
+        .first()
+        .is_some_and(|d| d.config["protocol"]["algorithm"] == cases::PULL);
+    if pull {
+        for spec in &mut expected.nodes {
+            spec.algorithm = cases::PULL.into();
+        }
+    }
     if h.schema != expected.schema
         || h.acceptors != expected.acceptors
         || desks.len() != expected.nodes.len()
@@ -428,7 +516,10 @@ pub fn read(t: &Tape) -> Result<Desks> {
     {
         return Err("not three colocated Multi-Paxos desks".into());
     }
-    let mut reader = Reader::default();
+    let mut reader = Reader {
+        pull,
+        ..Reader::default()
+    };
     for r in &t.rows {
         reader
             .step(r, t, &h.acceptors)

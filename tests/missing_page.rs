@@ -1,5 +1,7 @@
 //! Two has voted for both orders, but has only heard the second decision.
 //! Can it number the second order? Who fills the hole?
+#[path = "support/pages.rs"]
+pub mod pages;
 use quorum::{
     NodeId, Result, Simulator,
     projection::Tape,
@@ -71,6 +73,7 @@ fn finish(mut s: Simulator, when: u64) -> Result<Tape> {
         replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
         0
     );
+    pages::check(&t).unwrap();
     Ok(t)
 }
 
@@ -122,39 +125,36 @@ fn missing_page() -> Result<()> {
         assert_eq!(votes, [(0, 1), (1, 2)]);
         let notes = &t.projection.persistent[&ADA];
         assert_eq!(notes[3]["accepted"]["ticket"]["number"], 2);
-        assert_eq!(notes[5]["unknown"]["attempt"], 9);
+        assert_eq!(notes[5]["duplicate"]["attempt"], 9);
         assert_eq!(claims[0].0, 34);
         assert_eq!(claims[0].1, 1);
         println!("{restart:?}: claims (tick,slot,input) {claims:?}; pages (tick,input) {pages:?}");
-        if matches!(restart, Restart::Neither | Restart::Learner) {
-            assert_eq!(claims.len(), 1);
-            assert!(pages.is_empty());
-            assert_eq!(notes[7]["unknown"]["attempt"], 10);
-            continue;
-        }
+        assert_eq!(
+            notes[5]["duplicate"]["ticket"],
+            notes[3]["accepted"]["ticket"]
+        );
         assert_eq!(
             notes[7]["duplicate"]["ticket"],
             notes[3]["accepted"]["ticket"]
         );
-        assert_eq!(claims[1].1, 0);
+        // Both letters arrive at 34. The ordinary broadcast supplies
+        // slot one first, but the repair of slot zero releases both pages.
         let fill = claims[1].2;
-        // Same publication tick, different cause. A surviving desk
-        // drains both pages on learning slot zero. A rebuilt one
-        // has to hear slot one again, even though it voted for it.
-        let second = match restart {
-            Restart::Leader => {
-                assert_eq!(claims.len(), 2);
-                fill
-            }
-            Restart::Both => {
-                assert_eq!(claims.len(), 3);
-                assert_eq!(claims[2].1, 1);
-                assert_ne!(fill, claims[2].2);
-                claims[2].2
-            }
-            Restart::Neither | Restart::Learner => unreachable!(),
-        };
-        assert_eq!(pages, [(54, fill), (54, second)]);
+        assert_eq!(claims[1], (34, 0, fill));
+        assert!(claims[0].2 < fill);
+        assert_eq!(pages, [(34, fill), (34, fill)]);
+        let questions: Vec<_> = t
+            .rows
+            .iter()
+            .filter(|r| {
+                r.what == "result"
+                    && r.why == "send"
+                    && r.fields["node"] == TWO.0
+                    && r.fields["message"]["type"] == "ask"
+            })
+            .map(|r| (r.when, r.fields["message"]["slot"].clone()))
+            .collect();
+        assert_eq!(questions, [(32, json!(0))]);
     }
     Ok(())
 }
@@ -189,7 +189,7 @@ fn the_indispensable_voter() -> Result<()> {
         }
         if r.why == "save" {
             let record = &r.fields["record"];
-            assert!(record.get("published").is_none());
+
             let vote = &record["protocol"];
             if vote["record"] == "accepted" {
                 assert_eq!(vote["ballot"], json!([1, 0]));
@@ -198,7 +198,10 @@ fn the_indispensable_voter() -> Result<()> {
         }
     }
     assert_eq!(votes, (0..32).collect::<Vec<_>>());
-    assert_eq!(claims, (1..32).collect::<Vec<_>>());
-    assert_eq!(pad.last().unwrap()["unknown"]["unknown"]["order"], 2);
+    assert_eq!(claims, [1, 0].into_iter().chain(2..32).collect::<Vec<_>>());
+    let books = pages::entries(&t).unwrap();
+    assert_eq!(books[&TWO], books[&ZERO]);
+    assert_eq!(books[&TWO].len(), 32);
+    assert_eq!(pad.last().unwrap()["duplicate"]["ticket"]["number"], 2);
     Ok(())
 }

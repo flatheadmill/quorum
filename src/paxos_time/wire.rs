@@ -95,3 +95,12 @@ pub(crate) enum Record {
         value: Value,
     },
 }
+
+// The desk dialect adds a length to the heartbeat. It says where
+// to ask, never what to publish. Only Chosen carries the answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Pull {
+    Heartbeat { ballot: Ballot, prefix_len: u64 },
+    Ask { ballot: Ballot, slot: Slot },
+}

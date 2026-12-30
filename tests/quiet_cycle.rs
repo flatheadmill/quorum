@@ -1,4 +1,4 @@
-//! The Quiet Desk before learner repair. See docs/quiet-desk.md.
+//! The Quiet Desk after learner repair. See docs/quiet-desk.md.
 #[path = "support/pages.rs"]
 pub mod pages;
 use quorum::{
@@ -98,11 +98,7 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
     let books = pages::entries(&t).unwrap();
     assert_eq!(books[&ZERO], target);
     assert_eq!(books[&NodeId(1)], target);
-    if alg == "raft" || replace || short {
-        assert_eq!(books[&TWO], target);
-    } else {
-        assert_eq!(books[&TWO], opening[&TWO]);
-    }
+    assert_eq!(books[&TWO], target);
     for n in &t.projection.header.as_ref().unwrap().nodes {
         scenarios::timed_factory(n, &t.projection.persistent[&n.node])?;
     }
@@ -193,21 +189,33 @@ fn quiet_cycle() -> Result<()> {
     let replace = film("paxos", false, true)?;
     let short = film("paxos", true, false)?;
     let stable = film("paxos", false, false)?;
-    let seen = |t: &Tape| {
+    // At the first post-restart heartbeat the old ballot-only
+    // histories finally diverge. Even the input numbers match.
+    let heard = |t: &Tape| {
         t.projection
             .timed_inputs
             .values()
-            .filter(|i| i.to == TWO && i.observed_at.0 <= 94)
+            .filter(|i| i.to == TWO && i.observed_at.0 < 44)
             .cloned()
             .collect::<Vec<_>>()
     };
-
-    assert_eq!(seen(&replace), seen(&short));
-    assert_eq!(seen(&replace), seen(&stable));
-    assert_eq!(
-        short.projection.persistent[&TWO],
-        stable.projection.persistent[&TWO]
-    );
+    assert_eq!(heard(&short), heard(&stable));
+    for (t, len) in [(&short, 1), (&stable, 2), (&replace, 2)] {
+        let pulse = t
+            .projection
+            .timed_inputs
+            .values()
+            .find(|i| i.to == TWO && i.observed_at.0 == 44)
+            .unwrap();
+        assert_eq!(pulse.input_id.0, 60);
+        assert_eq!(
+            pulse.event,
+            quorum::time::Event::Message {
+                from: ZERO,
+                payload: json!({"type":"heartbeat","ballot":[1,0],"prefix_len":len})
+            }
+        );
+    }
     let pages = |t: &Tape, n: NodeId| {
         t.rows
             .iter()
@@ -226,8 +234,8 @@ fn quiet_cycle() -> Result<()> {
     assert_eq!(pages(&replace, ZERO), [(29, 1), (41, 2)]);
     assert_eq!(pages(&stable, ZERO), pages(&replace, ZERO));
     assert_eq!(pages(&short, TWO), [(30, 1)]);
-    assert_eq!(pages(&stable, TWO), [(30, 1)]);
-    assert_eq!(pages(&replace, TWO), [(30, 1), (125, 2)]);
+    assert_eq!(pages(&stable, TWO), [(30, 1), (46, 2)]);
+    assert_eq!(pages(&replace, TWO), [(30, 1), (46, 2)]);
     assert_eq!(
         replace.projection.persistent[&ADA],
         stable.projection.persistent[&ADA]
@@ -241,10 +249,7 @@ fn quiet_cycle() -> Result<()> {
     assert_eq!(decisions, [26, 30, 38, 42, 94, 98]);
     let pad = &replace.projection.persistent[&ADA];
     assert_eq!(pad[3]["accepted"]["ticket"]["number"], 2);
-    assert_eq!(
-        pad[5]["unknown"]["unknown"],
-        pad[3]["accepted"]["ticket"]["order"]["name"]
-    );
+    assert_eq!(pad[5]["duplicate"]["ticket"], pad[3]["accepted"]["ticket"]);
     assert_eq!(
         short.projection.persistent[&ADA]
             .iter()
@@ -252,38 +257,40 @@ fn quiet_cycle() -> Result<()> {
             .count(),
         3
     );
-    for t in [&replace, &short, &stable] {
-        let results: Vec<_> = t
+    // Price the quiet interval separately from Ada's later lookup.
+    for (t, lag) in [(&short, false), (&stable, true), (&replace, true)] {
+        let mut beats = 0;
+        let mut repair = vec![];
+        for r in t
             .rows
             .iter()
-            .filter(|r| r.when > 42 && r.when < 94 && r.what == "result")
-            .collect();
-        assert_eq!(results.len(), 13 * 5);
-        for (i, cycle) in results.chunks_exact(5).enumerate() {
-            let when = 43 + 4 * i as u64;
-            for (r, to) in cycle[..2].iter().zip([1, 2]) {
-                assert_eq!((r.when, r.why.as_str()), (when, "send"));
-                assert_eq!(r.fields["node"], 0);
-                assert_eq!(r.fields["to"], to);
-                assert_eq!(
-                    r.fields["message"],
-                    json!({"type":"heartbeat","ballot":[1,0]})
-                );
+            .filter(|r| r.when > 42 && r.when < 94 && r.what == "result" && r.why == "send")
+        {
+            let m = &r.fields["message"];
+            if m["type"] == "heartbeat" {
+                beats += 1;
+            } else {
+                repair.push((
+                    r.when,
+                    r.get::<NodeId>("node")?,
+                    r.get::<NodeId>("to")?,
+                    m["type"].as_str().unwrap(),
+                    m["slot"].as_u64().unwrap(),
+                ));
             }
-            for (r, (node, at, deadline)) in cycle[2..].iter().zip([
-                (0, when, when + 4),
-                (1, when + 1, when + 21),
-                (2, when + 1, when + 32),
-            ]) {
-                assert_eq!((r.when, r.why.as_str()), (at, "schedule"));
-                assert_eq!(r.fields["node"], node);
-                assert_eq!(r.fields["deadline"], deadline);
-            }
+        }
+        assert_eq!(beats, 26);
+        if lag {
+            assert_eq!(
+                repair,
+                [(44, TWO, ZERO, "ask", 1), (45, ZERO, TWO, "chosen", 1)]
+            );
+        } else {
+            assert!(repair.is_empty());
         }
     }
     println!(
-        "{} identical inputs at Two. Ada gets two at 42; Two says Unknown. Leave Zero alone: one page at 150. Stop Zero at 102: two pages at 125.",
-        seen(&replace).len()
+        "Paxos: ballot and length at 44. One question for slot 1, page at 46, no further questions."
     );
     Ok(())
 }

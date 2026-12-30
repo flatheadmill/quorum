@@ -64,7 +64,7 @@ pub fn entries(t: &Tape) -> Result<BTreeMap<NodeId, Vec<Value>>, u64> {
             let entry = &f["entry"];
             let spec = header.nodes.iter().find(|s| s.node == desk).unwrap();
             let order = match spec.config["protocol"]["algorithm"].as_str() {
-                Some("multi-paxos-time/1") => Some(entry),
+                Some("multi-paxos-time/1" | "multi-paxos-time-pull/1") => Some(entry),
                 Some("raft-time/1") => match entry.as_array().map(Vec::as_slice) {
                     Some([tag]) if tag == "noop" => None,
                     Some([tag, order]) if tag == "cmd" => Some(order),

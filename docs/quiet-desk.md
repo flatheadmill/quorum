@@ -4,11 +4,45 @@ Ada has ticket two. She asks another desk about it. The desk
 doesn't know. All three desks are running and the leader talks
 to the other two every four ticks. What would make it learn?
 
-    cargo test --locked --offline --test quiet_cycle -- --nocapture
+    cargo test --locked --offline --test quiet_cycle --test quiet_progress -- --nocapture
 
 In [the experiment](../tests/quiet_cycle.rs) Two has published the
 first ticket. Stop Two at 38, issue Ada's second ticket and restart
 Two at 42. There isn't a single letter left on the road.
+
+## One question
+
+At 44 Two hears Zero's ballot and a length. Two has one page. If
+Zero says one, Two does nothing. If Zero says two, Two asks for
+slot 1. Zero sends the same Chosen it would have sent when the
+decision was made. At 46 Two can publish ticket two. There are
+thirteen heartbeat rounds before Ada asks and only one question.
+
+The length is a hint. It cannot turn Two's old vote into a
+decision. Nor can it set the finish line for the experiment.
+In [the short advertisement](../tests/quiet_progress.rs) the
+leader has heard enough to teach five positions but keeps saying
+zero to Two. Every answer checks out. Two has no pages.
+
+## What does a question cost?
+
+Let Two miss the second decision and hear the next four before
+the answer arrives. Saving that answer can publish five pages.
+Crash it between any two effects of that turn. Only completed
+pages survive. A claim without its page saves no questions.
+
+In this run the leader sends a heartbeat every four ticks. Allow
+four ticks until the next send, one for delivery and two for the
+question and answer. Each further missing position costs at most
+four more ticks. That's 23 ticks for five positions on these
+one-tick roads. With a longer round trip the next pulse can
+provoke another question before the first answer arrives.
+
+The test prints the serialized JSON payload costs after restart.
+Five questions and five answers cost 710 bytes. With one more page
+saved before the crash they cost 568. The eighteen heartbeats
+cost 900 either way, including 270 bytes for the new length field.
+These are single-digit examples, not wire sizes for a real network.
 
 ## Could the book really end at one?
 
@@ -19,6 +53,7 @@ while Two is down costs nine: prompt, submission, two Accepts, two
 Accepted replies, two Chosens and a ticket. Letters dropped at the
 closed desk don't spend input numbers.
 
+In [the original experiment](https://github.com/flatheadmill/quorum/blob/22b5747/tests/quiet_cycle.rs) the heartbeat carried no length.
 Through 94 every input to Two matches, even the serial numbers.
 Zero wakes at 43 and sends its ballot to both peers. At 44 One
 sets an election deadline of 64 and Two sets 75. Zero sends again
@@ -33,7 +68,7 @@ other implementations of Paxos follows.
 
 ## What if the leader dies?
 
-Go back to the longer book. Ada accepted ticket two at 42. At 94
+Stay with that original implementation and the longer book. Ada accepted ticket two at 42. At 94
 she asks Two through a forwarding office. At 98 she hears Unknown.
 That tells her Two was behind when it answered, not that it is
 behind now. Compare [an older Unknown](come-back.md#what-does-silence-tell-ada)

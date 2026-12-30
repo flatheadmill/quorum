@@ -18,12 +18,31 @@ enum Control {
     Gap,
     EarlyChosen,
     WrongClaim,
+    OldSlot,
+    WrongAnswer,
+    HintClaim,
+    Exaggerate,
+    AnswerEarly,
 }
 
 struct Change(Box<dyn time::Node>, Control);
 impl time::Node for Change {
     fn receive(&mut self, ctx: &mut Context, input: &time::Input) -> Option<time::Schedule> {
         let answer = self.0.receive(ctx, input);
+        // Two votes are on disk, but only one reply has reached Zero.
+        if matches!(self.1, Control::Exaggerate | Control::AnswerEarly)
+            && input.to == ZERO
+            && input.observed_at.0 == 31
+        {
+            for d in &mut *ctx.desires {
+                if let Desire::Send { to: TWO, message } = d
+                    && message["type"] == "heartbeat"
+                {
+                    assert_eq!(message["prefix_len"], 0);
+                    message["prefix_len"] = json!(1);
+                }
+            }
+        }
         let time::Event::Message { from, payload } = &input.event else {
             return answer;
         };
@@ -57,6 +76,34 @@ impl time::Node for Change {
                 };
                 entry["work"] = json!("rush");
             }
+            Control::OldSlot if input.to == TWO && input.observed_at.0 == 44 => {
+                let Desire::Send { message, .. } = &mut ctx.desires[0] else {
+                    unreachable!()
+                };
+                assert_eq!(message["type"], "ask");
+                message["slot"] = json!(0);
+            }
+            Control::WrongAnswer if input.to == ZERO && input.observed_at.0 == 45 => {
+                let Desire::Send { message, .. } = &mut ctx.desires[0] else {
+                    unreachable!()
+                };
+                assert_eq!(message["type"], "chosen");
+                message["slot"] = json!(0);
+                message["value"] = order(1);
+            }
+            Control::HintClaim if input.to == TWO && input.observed_at.0 == 44 => {
+                ctx.commit(Slot(1), order(2));
+            }
+            Control::AnswerEarly if input.to == ZERO && payload["type"] == "ask" => {
+                ctx.send(
+                    *from,
+                    Chosen {
+                        ballot: BALLOT,
+                        slot: Slot(0),
+                        value: order(1),
+                    },
+                );
+            }
             _ => (),
         }
         answer
@@ -75,7 +122,10 @@ fn factory(
 }
 
 fn start(control: Control) -> Result<Simulator> {
-    let h = scenarios::header("come-back-paxos-held")?;
+    start_with(scenarios::header("come-back-paxos-held")?, control)
+}
+
+fn start_with(h: Header, control: Control) -> Result<Simulator> {
     let mut s = Simulator::timed(h, Box::new(std::io::sink()), factory(control))?;
     s.spawn_all()?;
     s.run(26)?;
@@ -214,6 +264,110 @@ fn a_refused_claim_still_needs_its_own_evidence() -> Result<()> {
     assert_eq!(
         read(&t).err().unwrap(),
         format!("line {}: claim without decision evidence", t.rows.len())
+    );
+    Ok(())
+}
+
+#[test]
+fn the_header_selects_the_heartbeat_even_before_the_first_order() -> Result<()> {
+    for (dialect, other) in [
+        (cases::ALGORITHM, cases::PULL),
+        (cases::PULL, cases::ALGORITHM),
+    ] {
+        let mut h = scenarios::header("come-back-paxos-held")?;
+        for n in &mut h.nodes {
+            if h.acceptors.contains(&n.node) {
+                n.config["protocol"]["algorithm"] = json!(dialect);
+            }
+        }
+        let s = start_with(h, Control::Stock)?;
+        let mut t = film(&s, Control::Stock)?;
+        assert!(read(&t)?.prefix(BALLOT, Incarnation(0))?.is_empty());
+        // No change to any Send. Neither a mixed room nor switching
+        // all three declarations can explain the original pulses.
+        for n in 0..3 {
+            t.rows[0].fields["nodes"][n]["config"]["protocol"]["algorithm"] = json!(other);
+            let mislabeled = Tape::read(&tape::encode(&t.rows))?;
+            assert!(read(&mislabeled).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_page_the_question_and_the_answer_are_distinct() -> Result<()> {
+    let run = |control, end| {
+        let mut s = start(control)?;
+        s.client_message(ADA, order(1))?;
+        s.run(38)?;
+        s.crash(TWO)?;
+        s.client_message(ADA, order(2))?;
+        s.run(42)?;
+        s.recover(TWO)?;
+        s.run(end)?;
+        film(&s, control)
+    };
+    let good = run(Control::Stock, 50)?;
+    assert_eq!(
+        read(&good)?.prefix(BALLOT, Incarnation(0))?,
+        [order(1), order(2)]
+    );
+    // A later exchange repairs both mistakes. The final disks agree.
+    for (control, when, reason) in [
+        (
+            Control::OldSlot,
+            44,
+            "Ask not for first missing position under this hint",
+        ),
+        (Control::WrongAnswer, 45, "Chosen does not answer this Ask"),
+    ] {
+        let bad = run(control, 50)?;
+        assert_eq!(good.projection.persistent, bad.projection.persistent);
+        let send = bad
+            .rows
+            .iter()
+            .find(|r| r.when == when && r.what == "result" && r.why == "send")
+            .unwrap();
+        assert_eq!(
+            read(&bad).err().unwrap(),
+            format!("line {}: {reason}", send.seq + 1)
+        );
+    }
+    let shortcut = run(Control::HintClaim, 44)?;
+    assert!(
+        read(&shortcut)
+            .err()
+            .unwrap()
+            .ends_with("claim without decision evidence")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_long_hint_can_buy_a_question_but_not_an_answer() -> Result<()> {
+    let run = |control| {
+        let mut s = start(control)?;
+        s.crash(TWO)?;
+        s.partition(ONE, ZERO, 9)?;
+        s.client_message(ADA, order(1))?;
+        s.run(30)?;
+        s.recover(TWO)?;
+        s.run(33)?;
+        film(&s, control)
+    };
+    let hint = run(Control::Exaggerate)?;
+    assert!(hint.rows.iter().any(|r| r.when == 33
+        && r.what == "dispatch"
+        && r.why == "message"
+        && r.fields["message"]["type"] == "ask"));
+    assert!(read(&hint)?.prefix(BALLOT, Incarnation(0))?.is_empty());
+    let premature = run(Control::AnswerEarly)?;
+    assert_eq!(hint.projection.persistent, premature.projection.persistent);
+    assert!(
+        read(&premature)
+            .err()
+            .unwrap()
+            .ends_with("no heard majority for this value")
     );
     Ok(())
 }

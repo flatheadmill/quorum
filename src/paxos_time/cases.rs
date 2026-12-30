@@ -12,6 +12,7 @@ use std::io::Write;
 use std::sync::LazyLock;
 
 pub(crate) const ALGORITHM: &str = "multi-paxos-time/1";
+pub(crate) const PULL: &str = "multi-paxos-time-pull/1";
 pub(crate) const AVAILABILITY: &str = "P.availability";
 pub(crate) const BROKEN_START: &str = "P.broken-start";
 pub(crate) const QUEUE: &str = "P.queue";
@@ -175,6 +176,22 @@ pub(crate) fn header(name: &str) -> Result<Header> {
     h.schema = time::SCHEMA;
     Ok(h)
 }
+// Only the three colocated desks have a verified publication cursor.
+// Bare cells keep their recorded heartbeat dialect.
+pub(crate) fn desk(
+    spec: &NodeSpec,
+    records: &[Value],
+    published: u64,
+) -> Result<Box<dyn time::Node>> {
+    let c = cell("P.cold.0000")?;
+    if !c.members().contains(&spec.node) || spec.config != json!(c.config()) {
+        return Err("pull requires three colocated Paxos desks".into());
+    }
+    let mut node = Paxos::restore(spec.node, c.config(), records)?;
+    node.first_missing = Some(Slot(published));
+    Ok(Box::new(node))
+}
+
 pub(crate) fn construct(spec: &NodeSpec, records: &[Value]) -> Result<Box<dyn time::Node>> {
     let cfg = Config::deserialize(&spec.config).map_err(|e| e.to_string())?;
     let c = cell(&cfg.case)?;

@@ -49,6 +49,9 @@ pub(crate) fn header(name: &str) -> Result<Header> {
     let with_office = name.starts_with("come-back-") || name.starts_with("two-orders-");
     let with_bob = name.starts_with("two-notebooks-");
     for spec in &mut h.nodes {
+        if spec.algorithm == crate::paxos_time::cases::ALGORITHM {
+            spec.algorithm = crate::paxos_time::cases::PULL.into();
+        }
         spec.config = json!(desk::Config {
             customer: ADA,
             other_customers: if with_bob { vec![BOB] } else { vec![] },

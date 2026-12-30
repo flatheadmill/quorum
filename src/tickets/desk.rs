@@ -125,6 +125,10 @@ fn restore(spec: &NodeSpec, records: &[Value]) -> Result<Desk> {
         }
     }
     let (dialect, protocol) = match protocol.algorithm.as_str() {
+        paxos_time::cases::PULL => (
+            Dialect::Paxos,
+            paxos_time::cases::desk(&protocol, &saves, book.cursor)?,
+        ),
         paxos_time::cases::ALGORITHM => (
             Dialect::Paxos,
             paxos_time::cases::construct(&protocol, &saves)?,
