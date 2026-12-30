@@ -1,6 +1,5 @@
-//! One turn at a time, in outlet order. The first journey can end
-//! at Ada's reply. On later journeys keep her mail while the voters
-//! finish talking, whichever voter happens to have come back.
+//! One turn at a time, in outlet order. Stop at Ada's reply or
+//! keep her mail while the voters finish talking.
 use crate::live::{Endpoint, Live, ONE, ZERO};
 use quorum::{
     NodeId,
@@ -20,17 +19,37 @@ pub const ADA: NodeId = NodeId(3);
 // The address comes from the sending outlet, not the frame.
 pub type Letter = (NodeId, Frame);
 
+pub fn open(ada: &mut Live, (from, frame): Letter, desk: NodeId, attempt: u64, number: u64) {
+    assert_eq!(from, desk);
+    assert_eq!(frame.id.node, from);
+    assert_eq!(frame.to, ADA);
+    assert_eq!(frame.message["attempt"], attempt);
+    assert_eq!(frame.message["ticket"]["number"], number);
+    assert!(ada.hear(from, frame).is_empty());
+}
+
 pub struct Road {
     desks: BTreeMap<NodeId, Live>,
 }
 
 impl Road {
     pub fn start(first: (NodeId, &Endpoint), other: (NodeId, &Endpoint)) -> Self {
-        let (id, first) = first;
-        let (peer, other) = other;
-        Self {
-            desks: BTreeMap::from([(id, first.start()), (peer, other.start())]),
+        let mut road = Self {
+            desks: BTreeMap::new(),
+        };
+        for (id, desk) in [first, other] {
+            road.start_desk(id, desk);
         }
+        road
+    }
+
+    pub fn start_desk(&mut self, id: NodeId, desk: &Endpoint) {
+        assert!(!self.desks.contains_key(&id));
+        self.desks.insert(id, desk.start());
+    }
+
+    pub fn stop_desk(&mut self, id: NodeId) {
+        self.desks.remove(&id).unwrap().stop();
     }
 
     pub fn wake(&mut self, id: NodeId) {

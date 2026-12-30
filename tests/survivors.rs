@@ -11,22 +11,14 @@ mod letters;
 pub mod live;
 #[path = "survivors/read.rs"]
 mod read;
-
 #[path = "support/road.rs"]
-mod road;
+pub mod road;
 
 use live::{Endpoint, Live, ONE, ZERO, endpoints};
 use quorum::NodeId;
-use road::{ADA, Letter, Road, TWO, Until};
+use road::{ADA, Letter, Road, TWO, Until, open};
 use serde_json::json;
 use std::{fs, path::Path};
-
-fn open(ada: &mut Live, (from, frame): Letter, desk: NodeId, attempt: u64, number: u64) {
-    assert_eq!(from, desk);
-    assert_eq!(frame.message["attempt"], attempt);
-    assert_eq!(frame.message["ticket"]["number"], number);
-    assert!(ada.hear(from, frame).is_empty());
-}
 
 // Only Ada stays live. The courier keeps no old letter for the survivors.
 fn opening(dir: &Path) -> (Live, Endpoint, Endpoint) {
