@@ -44,6 +44,13 @@ pub fn entries(t: &Tape) -> Result<BTreeMap<NodeId, Vec<Value>>, u64> {
     let mut books = BTreeMap::<NodeId, Vec<Value>>::new();
     let mut first = BTreeMap::<NodeId, Vec<&Value>>::new();
     let header = t.projection.header.as_ref().unwrap();
+    for desk in header
+        .nodes
+        .iter()
+        .filter(|n| n.algorithm == "ticket-desk/1")
+    {
+        books.insert(desk.node, vec![]);
+    }
     for r in &t.rows {
         let f = &r.fields;
         if r.what != "result" || f["outcome"] != "fulfilled" {
@@ -76,7 +83,7 @@ pub fn entries(t: &Tape) -> Result<BTreeMap<NodeId, Vec<Value>>, u64> {
         let Some(page) = f["record"].get("published") else {
             continue;
         };
-        let book = books.entry(desk).or_default();
+        let book = books.get_mut(&desk).ok_or(line)?;
         let slot = book.len() as u64;
         let (entry, order) = *claims.get(&(desk, life, slot)).ok_or(line)?;
         let prefix = first.entry(desk).or_default();

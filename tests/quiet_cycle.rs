@@ -91,6 +91,8 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
                 reading.prefix(Ballot(1, NodeId(1)), Incarnation(0))?,
                 target
             );
+        } else {
+            assert_eq!(reading.prefix(Ballot(1, ZERO), Incarnation(0))?, target);
         }
     }
     let books = pages::entries(&t).unwrap();
@@ -155,10 +157,16 @@ fn raft_target(t: &Tape) -> Vec<Value> {
                         let append = &request.fields["message"];
                         assert_eq!(append["type"], "append_entries");
                         assert_eq!(append["term"], 1);
-                        let end = append["prev"]["index"].as_i64().unwrap()
-                            + append["entries"].as_array().unwrap().len() as i64;
-                        assert_eq!(m["match_index"], end);
-                        let len = m["match_index"].as_u64().unwrap() as usize + 1;
+                        assert_eq!(append["leader"], ZERO.0);
+                        let prev = append["prev"]["index"].as_i64().unwrap();
+                        assert_eq!(append["prev"]["term"], if prev == -1 { 0 } else { 1 });
+                        let start = usize::try_from(prev + 1).unwrap();
+                        let entries = append["entries"].as_array().unwrap();
+                        let len = start + entries.len();
+                        assert_eq!(m["match_index"], len as i64 - 1);
+                        for (wire, entry) in entries.iter().zip(&logs[0][start..len]) {
+                            assert_eq!(wire, &json!([1, entry]));
+                        }
                         assert_eq!(logs[0][..len], logs[1][..len]);
                     }
                     _ => (),
