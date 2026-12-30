@@ -1,68 +1,11 @@
 //! The reader gets the three desks' files, never the bag of mail.
-use quorum::{
-    release::{self, EffectId, Frame},
-    tape::{self, Event},
-};
+use crate::letters::read;
+use quorum::{release, tape::Event};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 fn pages(dir: &Path) -> [Vec<u8>; 3] {
     ["0", "1", "3"].map(|name| fs::read(dir.join(name)).unwrap())
-}
-
-// Read aloud. Stop each reader at a receipt until the corresponding
-// Send attempt has been read. This includes letters to oneself.
-// An open attempt counts. Seeing one is NOT proof of delivery.
-fn read(files: &[Vec<u8>; 3]) -> [Vec<Event>; 3] {
-    let rows = files.each_ref().map(|bytes| {
-        let report = release::check(bytes).unwrap();
-        assert_eq!(report.uncertified_answers, 0);
-        tape::decode(bytes).unwrap()
-    });
-    let mut next = [0; 3];
-    let mut sent = Vec::new();
-    loop {
-        let before = next;
-        for (lane, page) in rows.iter().enumerate() {
-            while let Some(row) = page.get(next[lane]) {
-                if row.what == "dispatch" && row.why == "start" {
-                    assert_eq!(row.fields["live"], true);
-                }
-                if row.what == "dispatch" && row.why == "client" {
-                    assert_eq!(row.fields["to"], 3, "only Ada gets a prompt");
-                }
-                if row.what == "dispatch" && row.why == "message" {
-                    let frame = Frame {
-                        id: row.get("origin").unwrap(),
-                        to: row.get("to").unwrap(),
-                        message: row.value("message").unwrap(),
-                    };
-                    if !sent.contains(&frame) {
-                        break;
-                    }
-                }
-                if row.what == "attempt" && row.why == "send" {
-                    sent.push(Frame {
-                        id: EffectId {
-                            run: page[0].get("run").unwrap(),
-                            node: row.get("node").unwrap(),
-                            incarnation: row.get("incarnation").unwrap(),
-                            input_id: row.get("parent_input_id").unwrap(),
-                            index: row.get("index").unwrap(),
-                        },
-                        to: row.get("to").unwrap(),
-                        message: row.value("message").unwrap(),
-                    });
-                }
-                next[lane] += 1;
-            }
-        }
-        if before == next {
-            break;
-        }
-    }
-    assert_eq!(next, rows.each_ref().map(Vec::len), "no reader can advance");
-    rows
 }
 
 fn notes(page: &[Event]) -> Vec<Value> {

@@ -1,4 +1,6 @@
 //! Ada has her ticket. Is her first order still on its way?
+#[path = "support/letters.rs"]
+mod letters;
 #[path = "support/live.rs"]
 mod live;
 #[path = "first_ticket/read.rs"]
