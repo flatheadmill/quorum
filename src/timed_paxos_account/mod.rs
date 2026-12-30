@@ -1,6 +1,7 @@
 //! Independent recorded-time Paxos ledger. Projection already checks envelope
 //! identity, serial drain and cuts. Here a dispatch creates answer obligations;
 //! only a fulfilled result enters durable support, transport or knowledge.
+mod desks;
 mod obligations;
 use crate::paxos_time::{
     cases,
@@ -11,6 +12,7 @@ use crate::{
     projection::Tape,
     tape::{Event, Header},
 };
+pub use desks::{Desks, read as desks};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
