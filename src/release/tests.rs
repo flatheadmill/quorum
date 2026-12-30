@@ -6,6 +6,8 @@ use crate::{
 use serde_json::json;
 use std::fs;
 
+mod live;
+
 fn input(id: u64, at: u64, event: time::Event) -> Input {
     Input {
         input_id: InputId(id),

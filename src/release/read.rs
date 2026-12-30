@@ -13,6 +13,8 @@ pub struct Report {
     /// In file order. A complete Save attempt survives without its result.
     pub saves: Vec<Value>,
     /// No recorded result. A later Start can't settle these.
+    /// A Send may have escaped. A Schedule attempt alone doesn't
+    /// show that the host was ever offered that deadline.
     pub open_attempts: Vec<EffectId>,
 }
 
@@ -69,10 +71,15 @@ pub(super) fn drain(history: &[Event]) -> Result<Report> {
     let mut report = Report::default();
     let mut at = None;
     let mut finished = false;
+    // A batch needn't service timers at all. A live Start owns a fresh
+    // volatile registration; no registration survives into the next life.
+    let mut registration = None;
     for turn in history[1..].chunk_by(|_, next| next.what != "dispatch") {
         let input = turn[0].timed_input()?;
         let life = if input.event == time::Event::Start {
             at = None;
+            registration = (turn[0].fields.get("live") == Some(&Value::Bool(true)))
+                .then_some(time::Schedule { deadline: None });
             rows::successor(report.incarnation)?
         } else {
             if !finished {
@@ -82,11 +89,40 @@ pub(super) fn drain(history: &[Event]) -> Result<Report> {
         };
         rows::validate_input(&input, spec.node, report.high_water, at)?;
         let origin = message_origin(&turn[0], &run, &input)?;
-        expect(&turn[0], rows::dispatch(&input, life, origin.as_ref()))?;
+        expect(
+            &turn[0],
+            rows::dispatch(&input, life, origin.as_ref(), registration.is_some()),
+        )?;
+        if let Some(slot) = &mut registration {
+            if input.input_id != rows::next_input(report.high_water)? {
+                return Err("skipped live input number".into());
+            }
+            match input.event {
+                time::Event::Start => (),
+                time::Event::Wake => {
+                    if slot
+                        .deadline
+                        .take()
+                        .is_none_or(|due| due > input.observed_at)
+                    {
+                        return Err("no registration due for live Wake".into());
+                    }
+                }
+                time::Event::Message { .. } if origin.is_some() => (),
+                _ => return Err("scripted input in live life".into()),
+            }
+        }
         report.high_water = Some(input.input_id);
         report.incarnation = Some(life);
         at = Some(input.observed_at);
-        finished = answer(&mut report, &run, &input, life, &turn[1..])?;
+        finished = answer(
+            &mut report,
+            &run,
+            &input,
+            life,
+            &turn[1..],
+            registration.as_mut(),
+        )?;
     }
     Ok(report)
 }
@@ -99,6 +135,7 @@ fn answer(
     input: &time::Input,
     life: Incarnation,
     tail: &[Event],
+    registration: Option<&mut time::Schedule>,
 ) -> Result<bool> {
     let mut count = 0;
     let mut timer = false;
@@ -119,7 +156,11 @@ fn answer(
     report.completed_answers += 1;
 
     let mut drain = tail[count + 1..].iter();
-    for (index, want) in tail[..count - usize::from(timer)].iter().enumerate() {
+    let skip_schedule = timer && registration.is_none();
+    for (index, want) in tail[..count - usize::from(skip_schedule)]
+        .iter()
+        .enumerate()
+    {
         let Some(attempt) = drain.next() else {
             return Ok(false);
         };
@@ -138,6 +179,14 @@ fn answer(
             return Ok(false);
         };
         expect(result, rows::result(want))?;
+        if want.why == "schedule" {
+            let deadline: Option<time::LocalTime> = result.get("deadline")?;
+            if deadline.is_some_and(|at| at <= input.observed_at) {
+                return Err("non-future deadline".into());
+            }
+            registration.expect("live schedule").deadline = deadline;
+            break;
+        }
     }
     if let Some(extra) = drain.next() {
         return Err(format!("line {}: extra effect", extra.seq + 1));

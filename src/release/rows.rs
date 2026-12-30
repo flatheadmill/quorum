@@ -27,6 +27,17 @@ pub(super) fn successor(last: Option<Incarnation>) -> Result<Incarnation> {
     }
 }
 
+pub(super) fn next_input(high: Option<InputId>) -> Result<InputId> {
+    match high {
+        None => Ok(InputId(0)),
+        Some(id) => {
+            id.0.checked_add(1)
+                .map(InputId)
+                .ok_or("no more inputs".into())
+        }
+    }
+}
+
 pub(super) fn validate_input(
     input: &time::Input,
     node: NodeId,
@@ -48,11 +59,21 @@ pub(super) fn validate_input(
     Ok(())
 }
 
-pub(super) fn dispatch(input: &time::Input, life: Incarnation, origin: Option<&EffectId>) -> Event {
+pub(super) fn dispatch(
+    input: &time::Input,
+    life: Incarnation,
+    origin: Option<&EffectId>,
+    live: bool,
+) -> Event {
     let mut fields = json!({"input_id":input.input_id,"to":input.to,
                             "observed_at":input.observed_at,"incarnation":life});
     let why = match &input.event {
-        time::Event::Start => "start",
+        time::Event::Start => {
+            if live {
+                fields["live"] = json!(true);
+            }
+            "start"
+        }
         time::Event::Wake => "wake",
         time::Event::Client(value) => {
             fields["message"] = value.clone();

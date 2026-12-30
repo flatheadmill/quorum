@@ -22,6 +22,7 @@
 //! prefix from this implementation. We reject a torn line; we cannot
 //! detect rollback to a shorter valid prefix. Process loss or an error
 //! injected *instead* of sync isn't a device failure or a power cut.
+mod live;
 mod read;
 mod rows;
 #[cfg(test)]
@@ -32,6 +33,7 @@ use crate::{
     tape::{self, Effect, Event, NodeSpec},
     time,
 };
+pub use live::{Service, run_live};
 pub use read::{Report, check};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,7 +160,7 @@ pub fn run(
     before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
 ) -> Result<()> {
     let turns = inputs.iter().cloned().map(Turn::Scripted);
-    run_life(path, run, spec, turns, out, before_sync)
+    batch(path, run, spec, turns, out, before_sync)
 }
 
 /// Start a fresh life with a Start and strictly increasing local IDs.
@@ -178,10 +180,10 @@ pub fn run_turns(
     out: impl Write,
     before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
 ) -> Result<()> {
-    run_life(path, run, spec, turns.iter().cloned(), out, before_sync)
+    batch(path, run, spec, turns.iter().cloned(), out, before_sync)
 }
 
-fn run_life(
+fn batch(
     path: &Path,
     run: &str,
     spec: &NodeSpec,
@@ -189,22 +191,9 @@ fn run_life(
     mut out: impl Write,
     mut before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
 ) -> Result<()> {
-    let mut file = File::options()
-        .read(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.try_lock().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    let history = tape::decode(&bytes)?;
-    if history.first() != Some(&rows::header(run, spec)) {
-        return Err("wrong endpoint, run or implementation".into());
-    }
-    let report = read::drain(&history)?;
-    let life = rows::successor(report.incarnation)?;
+    let mut life = Life::open(path, run, spec)?;
     let mut inputs = Vec::new();
-    let mut high = report.high_water;
+    let mut high = life.high_water;
     let mut previous = None;
     for turn in turns {
         let (input, origin) = turn.unpack(run)?;
@@ -217,19 +206,66 @@ fn run_life(
         return Err("need a Start".into());
     }
 
-    // Our barrier, not a recovery-time assertion that our predecessor's
-    // sync returned. Never resume that process's drain.
-    file.sync_all().map_err(|e| e.to_string())?;
-    read::replay(&history, spec)?;
-    let mut process = Process::Timed(scenarios::timed_factory(spec, &report.saves)?);
-    let mut journal = Journal {
-        file,
-        next: history.len() as u64,
-    };
     for (input, origin) in &inputs {
-        let dispatch = rows::dispatch(input, life, origin.as_ref());
+        life.dispatch(input, origin.as_ref(), None, &mut out, &mut before_sync)?;
+    }
+    Ok(())
+}
+
+// Neither driver exposes a handle that could continue after a failed drain.
+struct Life {
+    run: String,
+    incarnation: Incarnation,
+    high_water: Option<InputId>,
+    journal: Journal,
+    process: Process,
+}
+
+impl Life {
+    fn open(path: &Path, run: &str, spec: &NodeSpec) -> Result<Self> {
+        let mut file = File::options()
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let history = tape::decode(&bytes)?;
+        if history.first() != Some(&rows::header(run, spec)) {
+            return Err("wrong endpoint, run or implementation".into());
+        }
+        let report = read::drain(&history)?;
+        // Our barrier, not a recovery-time assertion that our predecessor's
+        // sync returned. Never resume that process's drain.
+        file.sync_all().map_err(|e| e.to_string())?;
+        read::replay(&history, spec)?;
+        Ok(Self {
+            run: run.to_owned(),
+            incarnation: rows::successor(report.incarnation)?,
+            high_water: report.high_water,
+            journal: Journal {
+                file,
+                next: history.len() as u64,
+            },
+            process: Process::Timed(scenarios::timed_factory(spec, &report.saves)?),
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        input: &time::Input,
+        origin: Option<&EffectId>,
+        registration: Option<&mut time::Schedule>,
+        out: &mut impl Write,
+        before_sync: &mut impl FnMut(&EffectId, &Desire) -> io::Result<()>,
+    ) -> Result<()> {
+        let life = self.incarnation;
+        let journal = &mut self.journal;
+        let dispatch = rows::dispatch(input, life, origin, registration.is_some());
         journal.append(dispatch.clone())?;
-        let (desires, timer) = process.answer(&dispatch)?;
+        self.high_water = Some(input.input_id);
+        let (desires, timer) = self.process.answer(&dispatch)?;
         let mut answer = Vec::new();
         for effect in desires
             .into_iter()
@@ -244,14 +280,24 @@ fn run_life(
         journal.append(rows::close(input, life, answer.len()))?;
 
         for (index, (want, effect)) in answer.into_iter().enumerate() {
-            // A requested timer is part of the closed answer. This
-            // driver has no timer service to arm.
-            let Effect::Protocol(desire) = effect else {
-                continue;
+            let desire = match effect {
+                Effect::Protocol(desire) => desire,
+                // Always last. Only the live driver owns a registration.
+                Effect::Schedule(schedule) => {
+                    if let Some(slot) = registration {
+                        journal.append(rows::attempt(&want))?;
+                        if schedule.deadline.is_some_and(|at| at <= input.observed_at) {
+                            return Err("non-future deadline".into());
+                        }
+                        *slot = schedule;
+                        journal.append(rows::result(&want))?;
+                    }
+                    break;
+                }
             };
             let id = EffectId {
-                run: run.to_owned(),
-                node: spec.node,
+                run: self.run.clone(),
+                node: input.to,
                 incarnation: life,
                 input_id: input.input_id,
                 index,
@@ -265,10 +311,10 @@ fn run_life(
                     .map_err(|e| format!("sync {id:?}: {e}"))?;
             }
             if let Desire::Send { to, message } = desire {
-                write_line(&mut out, &Frame { id, to, message })?;
+                write_line(out, &Frame { id, to, message })?;
             }
             journal.append(rows::result(&want))?;
         }
+        Ok(())
     }
-    Ok(())
 }
