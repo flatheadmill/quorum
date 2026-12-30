@@ -140,7 +140,10 @@ fn interrupt_the_repair() -> Result<()> {
             replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
             0
         );
-        timed_paxos_account::desks(&t)?;
+        assert_eq!(
+            timed_paxos_account::desks(&t)?.prefix(Ballot(1, ZERO), Incarnation(0))?,
+            target
+        );
         let books = pages::entries(&t).unwrap();
         let deadline = 48 + 4 * (6 - kept) as u64 + 3;
         let due = t.rows.partition_point(|r| r.when <= deadline);
@@ -182,6 +185,78 @@ fn interrupt_the_repair() -> Result<()> {
         println!(
             "Kept {kept} of six: asks {questions:?}, {bytes} repair bytes, {pulses} heartbeat bytes."
         );
+    }
+    Ok(())
+}
+
+// Two voted for regular before it went down. The new ballot and
+// length are identical whether regular or rush actually won.
+#[test]
+fn an_old_vote_does_not_earn_a_page() -> Result<()> {
+    let one = NodeId(1);
+    let regular = json!({"name":{"customer":"Ada","order":1},"work":"regular"});
+    let mut common = None;
+    for work in ["regular", "rush"] {
+        let name = format!("old-vote-paxos-{work}");
+        let s = scenarios::capture(&name, Box::new(std::io::sink()))?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        let start = t.rows.partition_point(|r| r.when <= 61);
+        let cut = Tape::read(&tape::encode(&t.rows[..start]))?;
+        let target = timed_paxos_account::desks(&cut)?.prefix(Ballot(1, one), Incarnation(1))?;
+        assert_eq!(target, [json!({"name":regular["name"],"work":work})]);
+        assert!(pages::entries(&cut).unwrap()[&TWO].is_empty());
+        let disk = &cut.projection.persistent[&TWO];
+        assert!(disk.contains(
+            &json!({"protocol":{"record":"accepted","ballot":[1,0],"slot":0,"value":regular}})
+        ));
+        assert_eq!(
+            replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
+            0
+        );
+        timed_paxos_account::desks(&t)?;
+        let seen = t
+            .projection
+            .timed_inputs
+            .values()
+            .filter(|i| i.to == TWO && i.observed_at.0 < 67)
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(previous) = common {
+            assert_eq!(seen, previous);
+        }
+        common = Some(seen);
+        let ask = t
+            .rows
+            .iter()
+            .find(|r| {
+                r.what == "result"
+                    && r.why == "send"
+                    && r.fields["node"] == TWO.0
+                    && r.fields["message"]["type"] == "ask"
+            })
+            .unwrap();
+        assert_eq!(ask.when, 65);
+        assert_eq!(
+            ask.fields["message"],
+            json!({"type":"ask","ballot":[1,1],"slot":0})
+        );
+        let answer = t
+            .rows
+            .iter()
+            .position(|r| {
+                r.what == "dispatch"
+                    && r.why == "message"
+                    && r.fields["to"] == TWO.0
+                    && r.fields["message"]["type"] == "chosen"
+            })
+            .unwrap();
+        assert_eq!(t.rows[answer].when, 67);
+        assert_eq!(t.rows[answer].fields["message"]["value"], target[0]);
+        let before = Tape::read(&tape::encode(&t.rows[..answer]))?;
+        assert!(pages::entries(&before).unwrap()[&TWO].is_empty());
+        let end = t.rows.partition_point(|r| r.when <= 67);
+        let due = Tape::read(&tape::encode(&t.rows[..end]))?;
+        assert_eq!(pages::entries(&due).unwrap()[&TWO], target);
     }
     Ok(())
 }

@@ -311,6 +311,7 @@ fn every_published_page_matches_its_local_claim() -> Result<()> {
             "another-desk-",
             "competing-offers-",
             "two-notebooks-",
+            "old-vote-",
         ]
         .iter()
         .any(|p| name.starts_with(p))

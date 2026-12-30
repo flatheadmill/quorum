@@ -5,7 +5,7 @@ use crate::{InputId, Simulator, scenarios, tape::Header};
 use serde_json::json;
 use std::io::Write;
 
-pub(crate) const NAMES: [&str; 24] = [
+pub(crate) const NAMES: [&str; 26] = [
     "one-order-paxos-claim",
     "one-order-paxos-held",
     "one-order-paxos-delivered",
@@ -30,6 +30,8 @@ pub(crate) const NAMES: [&str; 24] = [
     "two-notebooks-paxos-bob-first",
     "two-notebooks-raft-ada-first",
     "two-notebooks-raft-bob-first",
+    "old-vote-paxos-regular",
+    "old-vote-paxos-rush",
 ];
 
 const ZERO: NodeId = NodeId(0);
@@ -98,6 +100,10 @@ mod stamps;
 fn run_script(name: &str, mut s: Simulator) -> Result<Simulator> {
     for id in [ZERO, ONE, TWO, ADA] {
         s.spawn(id)?;
+    }
+    if name.starts_with("old-vote-") {
+        old_vote(&mut s, name.ends_with("-rush"))?;
+        return Ok(s);
     }
     if name.starts_with("two-notebooks-") {
         s.spawn(BOB)?;
@@ -247,6 +253,33 @@ fn another_desk(s: &mut Simulator) -> Result<()> {
         json!({"name":{"customer":"Ada","order":2},"work":"regular"}),
     )?;
     s.run(100)?;
+    Ok(())
+}
+
+fn old_vote(s: &mut Simulator, rush: bool) -> Result<()> {
+    let order = |work: &str| json!({"name":{"customer":"Ada","order":1},"work":work});
+    s.run(26)?;
+    s.crash(ONE)?;
+    s.client_message(ADA, order("regular"))?;
+    s.run(27)?;
+    // Stop Zero before saving its own vote. Only Two votes.
+    s.arm_crash(ZERO, s.next_input_id(), 0)?;
+    s.run(28)?;
+    s.crash(TWO)?;
+    s.run(30)?;
+    s.recover(ONE)?;
+    s.run(48)?;
+    s.recover(ZERO)?;
+    // One and Zero can decide either way without Two.
+    let prompt = if rush {
+        json!({"offer":order("rush"),"at":ONE})
+    } else {
+        json!({"retry":order("regular"),"at":ONE})
+    };
+    s.client_message(ADA, prompt)?;
+    s.run(61)?;
+    s.recover(TWO)?;
+    s.run(75)?;
     Ok(())
 }
 

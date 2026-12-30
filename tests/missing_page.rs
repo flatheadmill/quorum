@@ -74,6 +74,7 @@ fn finish(mut s: Simulator, when: u64) -> Result<Tape> {
         0
     );
     pages::check(&t).unwrap();
+    quorum::timed_paxos_account::desks(&t)?;
     Ok(t)
 }
 

@@ -24,6 +24,33 @@ In [the short advertisement](../tests/quiet_progress.rs) the
 leader has heard enough to teach five positions but keeps saying
 zero to Two. Every answer checks out. Two has no pages.
 
+## Can I use my old vote?
+
+Sit at Two. At 28 you voted for regular. At 61 you restart with
+that vote still on disk. One tells you the book has one page.
+Can you fill it in? Watch only the letters across your own counter.
+
+```sh
+for work in regular rush; do
+    cargo run -q --locked -- old-vote-paxos-$work | jq -c '
+        select(.when >= 61 and .when <= 67) |
+        select((.what == "dispatch" and .why == "message" and .to == 2)
+            or (.what == "result" and .why == "send" and .node == 2)) |
+        [.when, .message]'
+done
+```
+
+Zero fell over before saving its own vote. One was down. Your vote
+was the only one. While you were away One and Zero could choose
+either job. In one run Ada retries regular; in the other she offers
+rush under the same name.
+
+At 65 the same heartbeat draws the same question. At 67 the answers
+differ. [Compare every input to Two](../tests/quiet_progress.rs)
+before that tick, all the way back to startup. They're identical.
+Had you copied your vote onto the page, the first film would have
+made a fine demonstration of a broken rule.
+
 ## What does a question cost?
 
 Let Two miss the second decision and hear the next four before
