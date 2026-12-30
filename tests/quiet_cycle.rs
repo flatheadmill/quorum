@@ -137,6 +137,15 @@ fn raft_target(t: &Tape) -> Vec<Value> {
                         assert_eq!(votes, [true, true]);
                     }
                     "append_entries_response" if m["success"] == true => {
+                        let request = &t.rows
+                            [t.projection.input_lines[&r.get("parent_input_id").unwrap()] - 1];
+                        assert_eq!(request.fields["from"], ZERO.0);
+                        let append = &request.fields["message"];
+                        assert_eq!(append["type"], "append_entries");
+                        assert_eq!(append["term"], 1);
+                        let end = append["prev"]["index"].as_i64().unwrap()
+                            + append["entries"].as_array().unwrap().len() as i64;
+                        assert_eq!(m["match_index"], end);
                         let len = m["match_index"].as_u64().unwrap() as usize + 1;
                         assert_eq!(logs[0][..len], logs[1][..len]);
                     }
@@ -272,6 +281,24 @@ fn raft_teaches_on_the_first_message() -> Result<()> {
             .collect::<Vec<_>>()
     };
     assert_eq!(inputs(&long_book), inputs(&short_book));
+    // Both disks already contain the entry when the reply arrives.
+    // Only dispatch gives Zero the evidence. No Commit yet.
+    let heard = long_book
+        .rows
+        .iter()
+        .position(|r| {
+            r.what == "dispatch"
+                && r.why == "message"
+                && r.fields["from"] == 1
+                && r.fields["message"]["match_index"] == 2
+        })
+        .unwrap();
+    let before = Tape::read(&tape::encode(&long_book.rows[..heard]))?;
+    let after = Tape::read(&tape::encode(&long_book.rows[..=heard]))?;
+    assert_eq!(before.projection.persistent, after.projection.persistent);
+    assert_eq!(raft_target(&before).len(), 2);
+    assert_eq!(raft_target(&after).len(), 3);
+    assert_eq!(pages::entries(&after).unwrap()[&ZERO].len(), 2);
     let order = json!({"name":{"customer":"Ada","order":2},"work":"regular"});
     for (t, long) in [(&long_book, true), (&short_book, false)] {
         let i = t
