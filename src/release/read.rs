@@ -98,7 +98,7 @@ pub(super) fn drain(history: &[Event]) -> Result<Report> {
                 return Err("skipped live input number".into());
             }
             match input.event {
-                time::Event::Start => (),
+                time::Event::Start | time::Event::Client(_) => (),
                 time::Event::Wake => {
                     if slot
                         .deadline

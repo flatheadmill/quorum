@@ -1,5 +1,5 @@
 use super::*;
-use Service::{Received, Stop, Time};
+use Service::{Prompt, Received, Stop, Time};
 
 fn desk(name: &str) -> Result<std::path::PathBuf> {
     let path = std::env::temp_dir().join(format!("quorum-{name}-{}", std::process::id()));
@@ -33,6 +33,51 @@ fn serve(path: &Path, next: impl FnMut(Option<LocalTime>) -> Result<Service>) ->
         |_, _| Ok(()),
     )?;
     Ok(wire)
+}
+
+#[test]
+fn a_local_prompt_has_a_clock_and_no_envelope() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("quorum-prompt-{}", std::process::id()));
+    let spec = &scenarios::header("wake-custody")?.nodes[0];
+    create(&path, "local", spec)?;
+    let replace = |at| Prompt {
+        observed_at: LocalTime(at),
+        value: json!("replace"),
+    };
+    let mut steps = [(4, Time(LocalTime(2))), (4, replace(3)), (8, replace(2))].into_iter();
+    let error = run_live(
+        &path,
+        "local",
+        spec,
+        LocalTime(0),
+        |due| {
+            let (deadline, action) = steps.next().unwrap();
+            assert_eq!(due, Some(LocalTime(deadline)));
+            Ok(action)
+        },
+        io::sink(),
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.contains("clock went backwards"));
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(check(&bytes)?.high_water, Some(InputId(1)));
+    let mut rows = tape::decode(&bytes)?;
+    let i = rows.iter().position(|r| r.why == "client").unwrap();
+    assert_eq!(
+        rows[i].timed_input()?,
+        input(1, 3, Client(json!("replace")))
+    );
+    for field in ["origin", "source", "from"] {
+        assert!(!rows[i].fields.contains_key(field));
+    }
+    // Even a torn-off answer cannot put a peer on a local prompt.
+    rows[i]
+        .fields
+        .insert("origin".into(), json!(grant_frame().id));
+    assert!(check(&tape::encode(&rows[..=i])).is_err());
+    fs::remove_file(path).unwrap();
+    Ok(())
 }
 
 // A deadline already due can be superseded before time service.

@@ -7,6 +7,12 @@ use time::{Input, LocalTime, Schedule};
 /// Stamp a queued frame at handover, not when it entered the queue.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Service {
+    /// A local request, not a letter. The host supplies a valid prompt
+    /// for this inhabitant. Like Time, it has no peer or envelope.
+    Prompt {
+        observed_at: LocalTime,
+        value: Value,
+    },
     Received {
         observed_at: LocalTime,
         peer: NodeId,
@@ -68,6 +74,15 @@ pub fn run_live(
                     event: time::Event::Wake,
                 };
                 (wake, None)
+            }
+            Service::Prompt { observed_at, value } => {
+                let prompt = Input {
+                    input_id: rows::next_input(life.high_water)?,
+                    to: spec.node,
+                    observed_at,
+                    event: time::Event::Client(value),
+                };
+                (prompt, None)
             }
             Service::Received {
                 observed_at,

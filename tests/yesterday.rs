@@ -1,19 +1,18 @@
 //! Can yesterday's question still get a yes?
 //! Only the road chooses which letters to hold. The desks supply
 //! every question and answer, including the one that gets no reply.
+#[path = "support/live.rs"]
+mod live;
 #[path = "yesterday/read.rs"]
 mod read;
 #[path = "yesterday/road.rs"]
 mod road;
 
+use live::{Endpoint as Desk, Live, ONE, ZERO};
 use quorum::{Incarnation, NodeId, release::Frame, tape};
-use road::{Desk, Live, ONE, ZERO, desks, take};
+use road::{desks, take};
 use serde_json::json;
-use std::{
-    fs,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
 // A gets out even though Zero fails in flush. Keep it for later.
 // Reopen the same file and let the new Zero ask B.
@@ -228,22 +227,9 @@ fn rival(dir: &Path, order: Order, restart: bool) {
     zero.check();
 }
 
-fn directory() -> PathBuf {
-    for n in 0u64.. {
-        let path =
-            std::env::temp_dir().join(format!("quorum-yesterday-{}-{n}", std::process::id()));
-        match fs::create_dir(&path) {
-            Ok(()) => return path,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => panic!("creating {}: {e}", path.display()),
-        }
-    }
-    unreachable!()
-}
-
 #[test]
 fn can_yesterdays_question_still_get_a_yes() {
-    let root = directory();
+    let root = live::directory("yesterday");
     println!("Journals: {}", root.display());
     old_prepare(&root.join("paxos-held"), false);
     old_prepare(&root.join("paxos-promised"), true);
