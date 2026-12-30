@@ -12,87 +12,14 @@ pub mod live;
 #[path = "survivors/read.rs"]
 mod read;
 
+#[path = "support/road.rs"]
+mod road;
+
 use live::{Endpoint, Live, ONE, ZERO, endpoints};
-use quorum::{
-    NodeId,
-    release::{Frame, Service},
-};
-use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fs,
-    path::Path,
-};
-
-const TWO: NodeId = NodeId(2);
-const ADA: NodeId = NodeId(3);
-
-// The address comes from the sending outlet, not the frame.
-type Letter = (NodeId, Frame);
-
-struct Road {
-    desks: BTreeMap<NodeId, Live>,
-}
-
-impl Road {
-    fn start(first: (NodeId, &Endpoint), other: (NodeId, &Endpoint)) -> Self {
-        let (id, first) = first;
-        let (peer, other) = other;
-        Self {
-            desks: BTreeMap::from([(id, first.start()), (peer, other.start())]),
-        }
-    }
-
-    fn wake(&mut self, id: NodeId) {
-        let letters = self.desks.get_mut(&id).unwrap().wake();
-        assert!(self.drain(id, letters).is_empty());
-    }
-
-    // Deliver even self-mail. Drop letters to the absent voter; none
-    // can carry an old order into a later life. Keep Ada's replies.
-    fn drain(&mut self, sender: NodeId, letters: Vec<Frame>) -> Vec<Letter> {
-        let mut bag: VecDeque<_> = letters.into_iter().map(|f| (sender, f)).collect();
-        let mut replies = vec![];
-        let mut turns = 0;
-        while let Some((from, frame)) = bag.pop_front() {
-            let to = frame.to;
-            if to == ADA {
-                replies.push((from, frame));
-                // The first journey ends at Ada. Zero has handed its
-                // letters out in order. Discard everything behind her
-                // reply, including any Chosen announcements.
-                if self.desks.contains_key(&ZERO) {
-                    break;
-                }
-            } else if let Some(desk) = self.desks.get_mut(&to) {
-                turns += 1;
-                assert!(turns < 256, "desk mail failed to drain");
-                let sent = desk.hear(from, frame);
-                bag.extend(sent.into_iter().map(|f| (to, f)));
-            } else {
-                assert!(matches!(to, ZERO | ONE | TWO));
-            }
-        }
-        replies
-    }
-
-    fn ask(&mut self, ada: &mut Live, value: Value) -> Letter {
-        let question = ada.input(|observed_at| Service::Prompt { observed_at, value });
-        let [answer] = self.drain(ADA, question).try_into().expect("one reply");
-        answer
-    }
-
-    fn offer(&mut self, ada: &mut Live, desk: NodeId) -> Letter {
-        let order = json!({"name":{"customer":"Ada","order":2},"work":"rush"});
-        self.ask(ada, json!({"offer":order,"at":desk}))
-    }
-
-    fn stop(self) {
-        for desk in self.desks.into_values() {
-            desk.stop();
-        }
-    }
-}
+use quorum::NodeId;
+use road::{ADA, Letter, Road, TWO, Until};
+use serde_json::json;
+use std::{fs, path::Path};
 
 fn open(ada: &mut Live, (from, frame): Letter, desk: NodeId, attempt: u64, number: u64) {
     assert_eq!(from, desk);
@@ -117,7 +44,12 @@ fn first_order(dir: &Path, protocol: &'static str) -> (Live, Endpoint, Endpoint)
     let mut road = Road::start((ZERO, &zero), (ONE, &one));
     road.wake(ZERO);
     let order = json!({"name":{"customer":"Ada","order":1},"work":"regular"});
-    let first = road.ask(&mut ada, order);
+    let sent = road.submit(&mut ada, order);
+    // Don't carry any Chosen announcements behind the first reply.
+    let [first] = road
+        .drain(ZERO, sent, Until::Reply)
+        .try_into()
+        .expect("one reply");
     open(&mut ada, first, ZERO, 7, 1);
     road.stop();
     (ada, one, two)

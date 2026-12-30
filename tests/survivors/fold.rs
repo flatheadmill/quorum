@@ -25,25 +25,20 @@ fn run(dir: &Path, route: Route) {
     road.wake(ZERO);
 
     let order = json!({"name":{"customer":"Ada","order":1},"work":"regular"});
-    let [request] = ada
-        .input(|observed_at| Service::Prompt {
-            observed_at,
-            value: order.clone(),
-        })
-        .try_into()
-        .expect("one order");
-    assert_eq!(request.to, ZERO);
-    let mut sent = road.desks.get_mut(&ZERO).unwrap().hear(ADA, request);
+    let mut sent = road.submit(&mut ada, order.clone());
 
     // Zero needed its own mail during the election. Only now do
     // we set aside its letter to itself. One still gets its letter.
     let held = if matches!(route, Route::WithholdSelf) {
         let i = sent.iter().position(|f| f.to == ZERO).unwrap();
         sent.remove(i);
-        assert!(road.drain(ZERO, sent).is_empty());
+        assert!(road.drain(ZERO, sent, Until::Reply).is_empty());
         None
     } else {
-        let [reply] = road.drain(ZERO, sent).try_into().expect("one reply");
+        let [reply] = road
+            .drain(ZERO, sent, Until::Reply)
+            .try_into()
+            .expect("one reply");
         if matches!(route, Route::HoldReply) {
             Some(reply)
         } else {
