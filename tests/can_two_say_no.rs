@@ -161,3 +161,115 @@ fn can_two_say_no() -> Result<()> {
     }
     Ok(())
 }
+
+// Give each survivor an office. Ask both after the ticket arrives.
+#[test]
+fn a_majority_of_books_can_be_behind() -> Result<()> {
+    for protocol in ["paxos", "raft"] {
+        let mut h = scenarios::header(&format!("come-back-{protocol}-held"))?;
+        h.scenario = format!("two-offices-{protocol}");
+        let mut other = h.nodes.iter().find(|n| n.node == VIA).unwrap().clone();
+        other.node = NodeId(5);
+        other.config["desk"] = json!(TWO);
+        for n in &mut h.nodes {
+            match n.node {
+                ZERO => {
+                    n.config.as_object_mut().unwrap().remove("office");
+                }
+                ONE => n.config["office"] = json!(VIA),
+                TWO => n.config["office"] = json!(other.node),
+                VIA => n.config["desk"] = json!(ONE),
+                _ => (),
+            }
+        }
+        h.nodes.push(other);
+        let mut s = Simulator::timed(h, Box::new(std::io::sink()), scenarios::timed_factory)?;
+        s.spawn_all()?;
+        s.run(26)?;
+        s.client_message(ADA, order(1))?;
+        s.run(28)?;
+        let deciding = quorum::InputId(s.next_input_id().0 + u64::from(protocol == "paxos"));
+        // Commit, publish, send Ada her ticket. Stop before the
+        // Chosens (Paxos) or a later heartbeat (Raft) can teach.
+        s.arm_crash(ZERO, deciding, 3)?;
+        s.run(30)?;
+        for via in [VIA, NodeId(5)] {
+            s.client_message(ADA, json!({"lookup":name(1),"lookup_via":via}))?;
+        }
+        s.run(35)?;
+        s.run(100)?;
+        for via in [VIA, NodeId(5)] {
+            s.client_message(ADA, json!({"lookup":name(1),"lookup_via":via}))?;
+        }
+        s.run(105)?;
+        s.finalize("horizon")?;
+        let t = Tape::read(&tape::encode(s.rows()))?;
+        assert_eq!(
+            replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
+            0
+        );
+        let end = t.rows.partition_point(|r| r.when <= 35);
+        let books = pages::entries(&Tape::read(&tape::encode(&t.rows[..end]))?).unwrap();
+        let ticket = json!({"number":1,"order":order(1)});
+        let (opening, vote) = if protocol == "paxos" {
+            (
+                vec![],
+                json!({"record":"accepted","ballot":[1,0],"slot":0,"value":order(1)}),
+            )
+        } else {
+            (
+                vec![json!(["noop"])],
+                json!({"record":"tagged_log_append","term":1,"entry":["cmd",order(1)]}),
+            )
+        };
+        let saved = |node: NodeId, when, record: Value| {
+            t.rows
+                .iter()
+                .find(|r| {
+                    r.when == when
+                        && r.what == "result"
+                        && r.why == "save"
+                        && r.fields["node"] == node.0
+                        && r.fields["outcome"] == "fulfilled"
+                        && r.fields["record"] == record
+                })
+                .unwrap()
+                .seq
+        };
+        let receipt = saved(ADA, 30, json!({"accepted":{"attempt":7,"ticket":ticket}}));
+        assert!(
+            t.rows
+                .iter()
+                .any(|r| r.when == 29 && r.what == "crash" && r.fields["node"] == ZERO.0)
+        );
+        let later = pages::entries(&t).unwrap();
+        for (desk, via, attempt) in [(ONE, VIA, 8), (TWO, NodeId(5), 9)] {
+            assert_eq!(books[&desk], opening);
+            assert!(saved(desk, 28, json!({"protocol":vote})) < receipt);
+            let checking = saved(
+                ADA,
+                30,
+                json!({"checking":{"attempt":attempt,"lookup":name(1),"via":via}}),
+            );
+            assert!(receipt < checking);
+            assert!(t.rows.iter().any(|r| r.what == "dispatch"
+                && r.why == "message"
+                && r.when == 32
+                && r.fields["to"] == desk.0
+                && r.fields["from"] == via.0
+                && r.fields["message"] == json!({"attempt":attempt,"lookup":name(1),"via":via})));
+            saved(
+                ADA,
+                34,
+                json!({"unknown":{"attempt":attempt,"unknown":name(1)}}),
+            );
+            assert!(later[&desk].starts_with(&books[&ZERO]));
+            saved(
+                ADA,
+                104,
+                json!({"duplicate":{"attempt":attempt+2,"ticket":ticket}}),
+            );
+        }
+    }
+    Ok(())
+}
