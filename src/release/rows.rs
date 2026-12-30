@@ -11,7 +11,7 @@ pub(super) fn header(run: &str, spec: &NodeSpec) -> Event {
         tape::actor(spec.node),
         "header",
         "endpoint",
-        json!({"schema":"endpoint/1","run":run,"spec":spec,"clock":"observed_at",
+        json!({"schema":"endpoint/2","run":run,"spec":spec,"clock":"observed_at",
                "implementation":tape::Implementation::current()}),
     )
 }
@@ -48,7 +48,7 @@ pub(super) fn validate_input(
     Ok(())
 }
 
-pub(super) fn dispatch(input: &time::Input, life: Incarnation) -> Event {
+pub(super) fn dispatch(input: &time::Input, life: Incarnation, origin: Option<&EffectId>) -> Event {
     let mut fields = json!({"input_id":input.input_id,"to":input.to,
                             "observed_at":input.observed_at,"incarnation":life});
     let why = match &input.event {
@@ -61,6 +61,12 @@ pub(super) fn dispatch(input: &time::Input, life: Incarnation) -> Event {
         time::Event::Message { from, payload } => {
             fields["from"] = json!(from);
             fields["message"] = payload.clone();
+            if let Some(id) = origin {
+                fields["source"] = json!("frame");
+                fields["origin"] = json!(id);
+            } else {
+                fields["source"] = json!("scripted");
+            }
             "message"
         }
     };

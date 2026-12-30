@@ -36,6 +36,23 @@ fn expect(row: &Event, mut expected: Event) -> Result<()> {
     Ok(())
 }
 
+// Never infer a script from a missing label. Check this even for a
+// dispatch with no close, which replay will not call.
+fn message_origin(row: &Event, run: &str, input: &time::Input) -> Result<Option<EffectId>> {
+    let time::Event::Message { from, .. } = &input.event else {
+        return Ok(None);
+    };
+    match row.get::<String>("source")?.as_str() {
+        "scripted" => Ok(None),
+        "frame" => {
+            let id: EffectId = row.get("origin")?;
+            id.check_sender(run, *from)?;
+            Ok(Some(id))
+        }
+        _ => Err(format!("line {}: unknown message source", row.seq + 1)),
+    }
+}
+
 pub(super) fn drain(history: &[Event]) -> Result<Report> {
     let header = history.first().ok_or("missing endpoint header")?;
     let run: String = header.get("run")?;
@@ -64,7 +81,8 @@ pub(super) fn drain(history: &[Event]) -> Result<Report> {
             report.incarnation.ok_or("missing Start")?
         };
         rows::validate_input(&input, spec.node, report.high_water, at)?;
-        expect(&turn[0], rows::dispatch(&input, life))?;
+        let origin = message_origin(&turn[0], &run, &input)?;
+        expect(&turn[0], rows::dispatch(&input, life, origin.as_ref()))?;
         report.high_water = Some(input.input_id);
         report.incarnation = Some(life);
         at = Some(input.observed_at);

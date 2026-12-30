@@ -1,8 +1,12 @@
-//! One recorded-time endpoint. A call to run owns one life, including
+//! One recorded-time endpoint. Each run owns one life, including
 //! the journal and the *first* handoff to anything that can outlive it.
-//! Peers and clocks are scripted. The driver doesn't interpret messages.
+//! On dispatch we distinguish a scripted message from a frame received
+//! on a bound connection. The driver doesn't interpret either body.
+//! Every message dispatch names its source: "scripted" without an
+//! origin, or "frame" with the envelope's EffectId as origin. A copy
+//! keeps its origin, not the local input number of a past dispatch.
 //!
-//! In endpoint/1 the journal IS the storage. A desire, even in a
+//! In endpoint/2 the journal IS the storage. A desire, even in a
 //! closed answer, is only a plan. Admitting a Save appends its record
 //! as the attempt itself. A whole, validated attempt in a surviving
 //! prefix therefore supplies that record on restart. A Send crosses
@@ -57,6 +61,58 @@ pub struct Frame {
     pub message: Value,
 }
 
+/// The host supplies the local input number and clock. For a received
+/// letter it also names the peer bound to the connection, independently
+/// of the frame. Only the frame supplies the body and the attempt id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Turn {
+    Scripted(time::Input),
+    Received {
+        input_id: InputId,
+        observed_at: time::LocalTime,
+        peer: NodeId,
+        frame: Frame,
+    },
+}
+
+impl EffectId {
+    fn check_sender(&self, run: &str, peer: NodeId) -> Result<()> {
+        if self.run != run {
+            return Err("frame from another run".into());
+        }
+        if self.node != peer {
+            return Err("frame from another peer".into());
+        }
+        Ok(())
+    }
+}
+
+impl Turn {
+    fn unpack(self, run: &str) -> Result<(time::Input, Option<EffectId>)> {
+        match self {
+            Self::Scripted(input) => Ok((input, None)),
+            Self::Received {
+                input_id,
+                observed_at,
+                peer,
+                frame,
+            } => {
+                frame.id.check_sender(run, peer)?;
+                let input = time::Input {
+                    input_id,
+                    observed_at,
+                    to: frame.to,
+                    event: time::Event::Message {
+                        from: peer,
+                        payload: frame.message,
+                    },
+                };
+                Ok((input, Some(frame.id)))
+            }
+        }
+    }
+}
+
 fn write_line(out: &mut impl Write, row: &impl Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec(row).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
@@ -92,16 +148,44 @@ impl Journal {
     }
 }
 
-/// Start a fresh life with a Start and strictly increasing scripted IDs.
-/// The host must provide the only way out. A Write cannot tell us
-/// whether the host kept a second handle. No continuation is returned,
-/// even on a partial write. A fault hook may *prevent* a sync;
-/// it cannot substitute its own claim of success for the file barrier.
+/// Run a life with only scripted inputs.
 pub fn run(
     path: &Path,
     run: &str,
     spec: &NodeSpec,
     inputs: &[time::Input],
+    out: impl Write,
+    before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
+) -> Result<()> {
+    let turns = inputs.iter().cloned().map(Turn::Scripted);
+    run_life(path, run, spec, turns, out, before_sync)
+}
+
+/// Start a fresh life with a Start and strictly increasing local IDs.
+/// The journal records a received frame's identity at dispatch, not
+/// arrival. We trust the host to keep each frame intact and bind its
+/// peer. Local replay can't vouch for a remote attempt.
+///
+/// The host must provide the only way out. A Write cannot tell us
+/// whether the host kept a second handle. No continuation is returned,
+/// even on a partial write. A fault hook may *prevent* a sync;
+/// it cannot substitute its own claim of success for the file barrier.
+pub fn run_turns(
+    path: &Path,
+    run: &str,
+    spec: &NodeSpec,
+    turns: &[Turn],
+    out: impl Write,
+    before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
+) -> Result<()> {
+    run_life(path, run, spec, turns.iter().cloned(), out, before_sync)
+}
+
+fn run_life(
+    path: &Path,
+    run: &str,
+    spec: &NodeSpec,
+    turns: impl Iterator<Item = Turn>,
     mut out: impl Write,
     mut before_sync: impl FnMut(&EffectId, &Desire) -> io::Result<()>,
 ) -> Result<()> {
@@ -119,15 +203,18 @@ pub fn run(
     }
     let report = read::drain(&history)?;
     let life = rows::successor(report.incarnation)?;
-    if inputs.is_empty() {
-        return Err("need a Start".into());
-    }
+    let mut inputs = Vec::new();
     let mut high = report.high_water;
     let mut previous = None;
-    for input in inputs {
-        rows::validate_input(input, spec.node, high, previous)?;
+    for turn in turns {
+        let (input, origin) = turn.unpack(run)?;
+        rows::validate_input(&input, spec.node, high, previous)?;
         high = Some(input.input_id);
         previous = Some(input.observed_at);
+        inputs.push((input, origin));
+    }
+    if inputs.is_empty() {
+        return Err("need a Start".into());
     }
 
     // Our barrier, not a recovery-time assertion that our predecessor's
@@ -139,8 +226,8 @@ pub fn run(
         file,
         next: history.len() as u64,
     };
-    for input in inputs {
-        let dispatch = rows::dispatch(input, life);
+    for (input, origin) in &inputs {
+        let dispatch = rows::dispatch(input, life, origin.as_ref());
         journal.append(dispatch.clone())?;
         let (desires, timer) = process.answer(&dispatch)?;
         let mut answer = Vec::new();

@@ -45,6 +45,206 @@ fn grant(round: &Value) -> Input {
     )
 }
 
+fn grant_frame() -> Frame {
+    let round = json!({"candidate":0,"last":{"index":-1,"term":0},"prospective":1,"token":4});
+    let Message { from, payload } = grant(&round).event else {
+        unreachable!()
+    };
+    Frame {
+        id: EffectId {
+            run: "poll".into(),
+            node: from,
+            incarnation: Incarnation(3),
+            input_id: InputId(51),
+            index: 2,
+        },
+        to: NodeId(0),
+        message: payload,
+    }
+}
+
+fn receive(id: u64, frame: Frame) -> Turn {
+    Turn::Received {
+        input_id: InputId(id),
+        observed_at: LocalTime(18),
+        peer: NodeId(1),
+        frame,
+    }
+}
+
+#[test]
+fn the_envelope_stays_outside_the_answer() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("quorum-envelope-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("script");
+    let path = dir.join("frame");
+    let spec = zero();
+    create(&script, "poll", &spec)?;
+    create(&path, "poll", &spec)?;
+    let start = input(0, 0, Start);
+    let wake = input(4, 16, Wake);
+    let frame = grant_frame();
+    let call = grant(&frame.message["round"]);
+    let mut expected = vec![];
+    run(
+        &script,
+        "poll",
+        &spec,
+        &[start.clone(), wake.clone(), call.clone()],
+        &mut expected,
+        |_, _| Ok(()),
+    )?;
+    let turns = [
+        Turn::Scripted(start),
+        Turn::Scripted(wake),
+        receive(7, frame.clone()),
+    ];
+    let mut sent = vec![];
+    run_turns(&path, "poll", &spec, &turns, &mut sent, |_, _| Ok(()))?;
+    assert_eq!(sent, expected);
+
+    let bytes = fs::read(&path).unwrap();
+    let mut rows = tape::decode(&bytes)?;
+    assert_eq!(rows[0].fields["schema"], "endpoint/2");
+    let i = rows
+        .iter()
+        .position(|r| r.what == "dispatch" && r.why == "message")
+        .unwrap();
+    let receipt = &rows[i];
+    assert_eq!(receipt.timed_input()?, call);
+    assert_eq!(receipt.fields["source"], "frame");
+    assert_eq!(receipt.get::<EffectId>("origin")?, frame.id);
+    assert_eq!(check(&bytes)?.high_water, Some(InputId(7)));
+
+    // Zero alone cannot tell whether One used a different input.
+    let mut other = rows.clone();
+    other[i].fields["origin"]["input_id"] = json!(52);
+    check(&tape::encode(&other))?;
+
+    // Change only the testimony. Every other byte, including the
+    // outgoing requests and their identities, is unchanged.
+    rows[i].fields.remove("origin");
+    assert!(check(&tape::encode(&rows)).is_err());
+    rows[i].fields.insert("source".into(), json!("scripted"));
+    assert_eq!(tape::encode(&rows), fs::read(&script).unwrap());
+    rows[i].fields.remove("source");
+    assert!(check(&tape::encode(&rows)).is_err());
+    fs::remove_dir_all(dir).unwrap();
+    Ok(())
+}
+
+#[test]
+fn check_the_whole_route_before_starting() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("quorum-route-{}", std::process::id()));
+    let spec = zero();
+    create(&path, "poll", &spec)?;
+    let before = fs::read(&path).unwrap();
+    let mut wrong_run = grant_frame();
+    wrong_run.id.run = "elsewhere".into();
+    let mut wrong_peer = grant_frame();
+    wrong_peer.id.node = NodeId(2);
+    let mut wrong_desk = grant_frame();
+    wrong_desk.to = NodeId(1);
+    for bad in [
+        receive(7, wrong_run),
+        receive(7, wrong_peer),
+        receive(7, wrong_desk),
+        receive(4, grant_frame()),
+    ] {
+        let turns = [
+            Turn::Scripted(input(0, 0, Start)),
+            Turn::Scripted(input(4, 16, Wake)),
+            bad,
+        ];
+        let mut sent = vec![];
+        let result = run_turns(&path, "poll", &spec, &turns, &mut sent, |_, _| {
+            panic!("reached the barrier")
+        });
+        assert!(result.is_err());
+        assert!(sent.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn even_an_unfinished_receipt_needs_its_origin() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("quorum-receipt-{}", std::process::id()));
+    let spec = zero();
+    create(&path, "poll", &spec)?;
+    let frame = grant_frame();
+    let turns = [
+        Turn::Scripted(input(0, 0, Start)),
+        receive(7, frame.clone()),
+    ];
+    run_turns(&path, "poll", &spec, &turns, io::sink(), |_, _| Ok(()))?;
+    let mut rows = tape::decode(&fs::read(&path).unwrap())?;
+    let i = rows
+        .iter()
+        .position(|r| r.what == "dispatch" && r.why == "message")
+        .unwrap();
+    rows.truncate(i + 1);
+    let cut = tape::encode(&rows);
+    assert_eq!(check(&cut)?.uncertified_answers, 1);
+    let refuse = |lie: &[Event]| {
+        let edited = tape::encode(lie);
+        let why = check(&edited).unwrap_err();
+        fs::write(&path, &edited).unwrap();
+        assert_eq!(play(&path, &[input(8, 0, Start)]).unwrap_err(), why);
+        assert_eq!(fs::read(&path).unwrap(), edited);
+    };
+    for field in ["source", "origin"] {
+        let mut lie = rows.clone();
+        lie[i].fields.remove(field);
+        refuse(&lie);
+    }
+    for (field, value) in [
+        ("source", json!("unknown")),
+        ("source", json!("scripted")),
+        ("origin", Value::Null),
+        ("from", json!(2)),
+        ("to", json!(1)),
+    ] {
+        let mut lie = rows.clone();
+        lie[i].fields.insert(field.into(), value);
+        refuse(&lie);
+    }
+    let mut lie = rows.clone();
+    lie[i].fields["origin"]["run"] = json!("elsewhere");
+    refuse(&lie);
+    let mut lie = rows.clone();
+    lie[i].fields["origin"]["extra"] = json!(0);
+    refuse(&lie);
+    let mut lie = rows.clone();
+    lie[1].fields.insert("origin".into(), json!(frame.id));
+    refuse(&lie);
+
+    // No re-execution of the interrupted turn. A fresh dispatch of
+    // the same frame has its own local number and keeps the old name.
+    fs::write(&path, &cut).unwrap();
+    let turns = [
+        Turn::Scripted(input(8, 0, Start)),
+        receive(9, frame.clone()),
+    ];
+    run_turns(&path, "poll", &spec, &turns, io::sink(), |_, _| Ok(()))?;
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(&cut));
+    let report = check(&bytes)?;
+    assert_eq!(report.uncertified_answers, 1);
+    assert_eq!(report.incarnation, Some(Incarnation(1)));
+    assert_eq!(report.high_water, Some(InputId(9)));
+    let rows = tape::decode(&bytes)?;
+    let copies: Vec<_> = rows
+        .iter()
+        .filter(|r| r.fields.contains_key("origin"))
+        .collect();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[1].get::<EffectId>("origin")?, frame.id);
+    fs::remove_file(path).unwrap();
+    Ok(())
+}
+
 // A new envelope identity on the outside wouldn't change the token
 // Raft actually sees on the inside.
 #[test]

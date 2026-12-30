@@ -5,16 +5,20 @@ mod post;
 mod road;
 
 use quorum::Result;
-use std::{fs, path::PathBuf, time::SystemTime};
+use std::{fs, io::ErrorKind, path::PathBuf};
 
 fn desk_files() -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("quorum-letters-{}-{stamp}", std::process::id()));
-    fs::create_dir(&path).unwrap();
-    path
+    // Parallel tests can read the same clock value. Only a successful
+    // create gives this test a directory it owns, even after PID reuse.
+    for n in 0u64.. {
+        let path = std::env::temp_dir().join(format!("quorum-letters-{}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("creating {}: {e}", path.display()),
+        }
+    }
+    unreachable!()
 }
 
 #[test]
@@ -39,5 +43,13 @@ fn did_the_second_letter_get_out() -> Result<()> {
     if std::env::var_os("KEEP_LETTERS").is_none() {
         fs::remove_dir_all(dir).unwrap();
     }
+    Ok(())
+}
+
+#[test]
+fn two_heartbeats_or_one_twice() -> Result<()> {
+    let dir = desk_files();
+    road::heartbeats(&dir)?;
+    fs::remove_dir_all(dir).unwrap();
     Ok(())
 }

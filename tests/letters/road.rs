@@ -118,8 +118,8 @@ struct Opening {
 }
 
 impl Opening {
-    fn new() -> Result<Self> {
-        let sim = scenarios::capture("two-notebooks-raft-ada-first", Box::new(io::sink()))?;
+    fn new(film: &str) -> Result<Self> {
+        let sim = scenarios::capture(film, Box::new(io::sink()))?;
         let specs: Vec<tape::NodeSpec> = sim.rows()[0].get("nodes")?;
         let spec = |node| specs.iter().find(|s| s.node == node).unwrap().clone();
         let calls = sim
@@ -198,6 +198,7 @@ impl Opening {
         if through == 45 {
             calls.retain(|i| i.input_id.0 != 39);
         }
+        let mut deliveries = vec![];
         let mut stubs = vec![];
         let mut prefix = vec![];
         for (&index, &source) in arrivals.iter().zip(sources) {
@@ -211,6 +212,7 @@ impl Opening {
             let f = frame(&wire, source, ZERO);
             let input = calls.iter_mut().find(|i| i.input_id.0 == index).unwrap();
             deliver(input, f);
+            deliveries.push((input.input_id, f.clone()));
             stubs.push((input.input_id, f.id.clone()));
         }
         release::create(&zero, RUN, &self.zero)?;
@@ -223,7 +225,16 @@ impl Opening {
         assert!(pair[0].starts_with(&prefix));
         assert!(pair[1].starts_with(&old));
         release::check(&pair[0])?;
+        let received = receive(
+            &dir.join("received"),
+            &self.zero,
+            &calls,
+            ONE,
+            &deliveries,
+            &pair[0],
+        )?;
         assert_eq!(release::check(&pair[1])?.open_attempts, [b]);
+        corroborate(&pair[1], &received)?;
         fs::write(dir.join("stubs.json"), serde_json::to_vec(&stubs).unwrap()).unwrap();
         Ok(pair)
     }
@@ -232,7 +243,7 @@ impl Opening {
 pub fn play(dir: &Path) -> Result<()> {
     use Road::*;
     use Stop::*;
-    let opening = Opening::new()?;
+    let opening = Opening::new("two-notebooks-raft-ada-first")?;
     let film =
         |name: &str, stop, from: &[u64], road| opening.film(&dir.join(name), stop, from, road);
     assert!(film("A", Barrier, &[30], Early)? == film("B", Flush, &[34], Early)?);
@@ -263,6 +274,31 @@ pub fn play(dir: &Path) -> Result<()> {
     assert!(short[1].len() < ac[1].len() && ac[1].starts_with(&short[1]));
     println!("At 36/45: short/ needs B if complete. It is also a prefix of late-AC/.");
     assert!(ac == film("late-AB", Flush, &[30, 34], Reopen)?);
+    // B escaped but never reached Zero. Even the origin names
+    // observed on the receiving side are identical to late-AC.
+    assert!(ac == film("held-B", Flush, &[30, 43], Reopen)?);
+    let stubs = |name: &str| fs::read(dir.join(name).join("stubs.json")).unwrap();
+    assert_eq!(stubs("late-AC"), stubs("held-B"));
+    assert_ne!(stubs("late-AB"), stubs("held-B"));
+    let received = |name: &str| fs::read(dir.join(name).join("received")).unwrap();
+    assert_eq!(received("late-AC"), received("held-B"));
+    assert_ne!(received("late-AB"), received("held-B"));
+    assert_ne!(received("AB"), received("BA"));
+    assert_ne!(received("AB"), received("AA"));
+    // An open attempt is a perfectly good name to steal. Dress C
+    // as B on the road where B never reached the pipe.
+    let mut lie = tape::decode(&received("late-AC"))?;
+    let b = &release::check(&ac[1])?.open_attempts[0];
+    let last = lie
+        .iter_mut()
+        .find(|r| r.what == "dispatch" && r.fields["input_id"] == 45)
+        .unwrap();
+    assert_eq!(last.get::<EffectId>("origin")?.input_id, InputId(43));
+    last.fields["origin"] = serde_json::json!(b);
+    let edited = tape::encode(&lie);
+    release::check(&edited)?;
+    corroborate(&ac[1], &edited)?;
+    assert_eq!(edited, received("late-AB"));
     println!("At 36/45: AB or AC. No copies, same files even after One reopens.");
     let fence = film("fence", Flush, &[30, 34], Fence)?;
     assert!(fence == film("fence-BA", Flush, &[34, 30], Fence)?);
@@ -400,5 +436,135 @@ fn deal(dir: &Path, pair: &[Vec<u8>; 2]) -> Result<()> {
         fs::write(scraps.join(lane.to_string()), page).unwrap();
     }
     println!("Scraps: {}", scraps.display());
+    Ok(())
+}
+
+// Run another copy of the receiver. Only its disputed inputs come
+// through the transport. The script supplies local names and times,
+// never a message body alongside the frame.
+fn receive(
+    path: &Path,
+    spec: &tape::NodeSpec,
+    calls: &[Input],
+    peer: NodeId,
+    deliveries: &[(InputId, Frame)],
+    scripted: &[u8],
+) -> Result<Vec<u8>> {
+    use release::Turn;
+    let turns: Vec<_> = calls
+        .iter()
+        .map(
+            |call| match deliveries.iter().find(|(id, _)| *id == call.input_id) {
+                Some((_, frame)) => Turn::Received {
+                    input_id: call.input_id,
+                    observed_at: call.observed_at,
+                    peer,
+                    frame: frame.clone(),
+                },
+                None => Turn::Scripted(call.clone()),
+            },
+        )
+        .collect();
+    release::create(path, RUN, spec)?;
+    release::run_turns(path, RUN, spec, &turns, io::sink(), |_, _| Ok(()))?;
+    let bytes = fs::read(path).unwrap();
+    release::check(&bytes)?;
+    let mut rows = tape::decode(&bytes)?;
+    let mut expected = deliveries.iter();
+    for row in &mut rows {
+        if row.fields.get("source") == Some(&serde_json::json!("frame")) {
+            let (input, frame) = expected.next().expect("extra frame");
+            assert_eq!(row.get::<InputId>("input_id")?, *input);
+            assert_eq!(row.get::<EffectId>("origin")?, frame.id);
+            row.fields.remove("origin");
+            row.fields
+                .insert("source".into(), serde_json::json!("scripted"));
+        }
+    }
+    assert!(expected.next().is_none());
+    // Everything else, down to every desire and result, must agree.
+    assert_eq!(tape::encode(&rows), scripted);
+    Ok(bytes)
+}
+
+pub fn heartbeats(dir: &Path) -> Result<()> {
+    let opening = Opening::new("two-notebooks-paxos-ada-first")?;
+    let zero = dir.join("0");
+    let one = dir.join("1");
+    release::create(&zero, RUN, &opening.zero)?;
+    let wire = life(&zero, &opening.zero, &opening.script(ZERO, 27), None)?;
+    let sender = fs::read(zero).unwrap();
+    release::check(&sender)?;
+    let a = frame(&wire, 12, ONE);
+    let b = frame(&wire, 16, ONE);
+    assert_eq!(a.message["type"], "heartbeat");
+    assert_eq!(a.message, b.message);
+    assert_eq!(a.id.incarnation, b.id.incarnation);
+    assert_ne!(a.id, b.id);
+
+    // Follow the equal letters with a different body that elicits
+    // both a Save and a reply. Check the entire subsequent drain.
+    let accept = frame(&wire, 27, ONE);
+    assert_eq!(accept.message["type"], "accept");
+    let calls = opening.script(ONE, 31);
+    release::create(&one, RUN, &opening.one)?;
+    let replies = life(&one, &opening.one, &calls, None)?;
+    assert_eq!(frame(&replies, 31, ZERO).message["type"], "accepted");
+    let scripted = fs::read(one).unwrap();
+    release::check(&scripted)?;
+    let play = |name: &str, x: &Frame, y: &Frame| {
+        receive(
+            &dir.join(name),
+            &opening.one,
+            &calls,
+            ZERO,
+            &[
+                (InputId(14), x.clone()),
+                (InputId(17), y.clone()),
+                (InputId(31), accept.clone()),
+            ],
+            &scripted,
+        )
+    };
+    let ab = play("AB", a, b)?;
+    let ba = play("BA", b, a)?;
+    let aa = play("AA", a, a)?;
+    for journal in [&ab, &ba, &aa] {
+        corroborate(&sender, journal)?;
+    }
+    assert_ne!(ab, ba);
+    assert_ne!(ab, aa);
+    assert_ne!(ba, aa);
+    Ok(())
+}
+
+// The fixture has both intact journals. Each recorded frame should
+// name one Send attempt, not necessarily a result. Don't consume the
+// attempt: a second receipt may be another copy of that same letter.
+fn corroborate(sender: &[u8], receiver: &[u8]) -> Result<()> {
+    let sent = tape::decode(sender)?;
+    let mut checked = 0;
+    for row in tape::decode(receiver)? {
+        if row.what != "dispatch" || row.why != "message" || row.get::<String>("source")? != "frame"
+        {
+            continue;
+        }
+        let id: EffectId = row.get("origin")?;
+        assert_eq!(sent[0].fields["run"], id.run);
+        let mut attempts = sent.iter().filter(|s| {
+            s.what == "attempt"
+                && s.why == "send"
+                && s.fields["node"] == id.node.0
+                && s.fields["incarnation"] == id.incarnation.0
+                && s.fields["parent_input_id"] == id.input_id.0
+                && s.fields["index"] == id.index
+        });
+        let attempt = attempts.next().expect("missing named attempt");
+        assert!(attempts.next().is_none());
+        assert_eq!(attempt.fields["to"], row.fields["to"]);
+        assert_eq!(attempt.fields["message"], row.fields["message"]);
+        checked += 1;
+    }
+    assert!(checked > 0);
     Ok(())
 }
