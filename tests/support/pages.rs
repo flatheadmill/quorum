@@ -34,8 +34,14 @@ fn valid_order(raw: &Value) -> bool {
 }
 
 pub fn check(t: &Tape) -> Result<(), u64> {
+    entries(t).map(|_| ())
+}
+
+// Keep the complete claim behind each published position. A no-op,
+// repeat or conflict consumes a position too.
+pub fn entries(t: &Tape) -> Result<BTreeMap<NodeId, Vec<Value>>, u64> {
     let mut claims = BTreeMap::new();
-    let mut cursors = BTreeMap::<NodeId, u64>::new();
+    let mut books = BTreeMap::<NodeId, Vec<Value>>::new();
     let mut first = BTreeMap::<NodeId, Vec<&Value>>::new();
     let header = t.projection.header.as_ref().unwrap();
     for r in &t.rows {
@@ -62,7 +68,7 @@ pub fn check(t: &Tape) -> Result<(), u64> {
             if order.is_some_and(|v| !valid_order(v)) {
                 return Err(line);
             }
-            claims.insert((desk, life, slot), order);
+            claims.insert((desk, life, slot), (entry, order));
         }
         if r.why != "save" {
             continue;
@@ -70,10 +76,11 @@ pub fn check(t: &Tape) -> Result<(), u64> {
         let Some(page) = f["record"].get("published") else {
             continue;
         };
-        let slot = cursors.entry(desk).or_default();
-        let order = *claims.get(&(desk, life, *slot)).ok_or(line)?;
+        let book = books.entry(desk).or_default();
+        let slot = book.len() as u64;
+        let (entry, order) = *claims.get(&(desk, life, slot)).ok_or(line)?;
         let prefix = first.entry(desk).or_default();
-        if *page != expected(prefix, order, *slot) {
+        if *page != expected(prefix, order, slot) {
             return Err(line);
         }
         if let Some(o) = order
@@ -81,7 +88,7 @@ pub fn check(t: &Tape) -> Result<(), u64> {
         {
             prefix.push(o);
         }
-        *slot += 1;
+        book.push(entry.clone());
     }
-    Ok(())
+    Ok(books)
 }

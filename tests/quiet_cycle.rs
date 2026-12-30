@@ -1,13 +1,13 @@
 //! The Quiet Desk before learner repair. See docs/quiet-desk.md.
 #[path = "support/pages.rs"]
-mod pages;
+pub mod pages;
 use quorum::{
     NodeId, Result, Simulator,
     projection::Tape,
     replay::{self, Mode},
     scenarios, tape,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const ZERO: NodeId = NodeId(0);
 const TWO: NodeId = NodeId(2);
@@ -49,6 +49,23 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
     s.run(42)?;
     assert!(s.pending().is_empty(), "{:?}", s.pending());
     s.recover(TWO)?;
+    let cut = Tape::read(&tape::encode(s.rows()))?;
+    let mut expected = vec![ask(1)];
+    if !short {
+        expected.push(ask(2));
+    }
+    if alg == "raft" {
+        expected = std::iter::once(json!(["noop"]))
+            .chain(expected.into_iter().map(|o| json!(["cmd", o])))
+            .collect();
+        assert_eq!(raft_target(&cut), expected);
+    }
+    let opening = pages::entries(&cut).unwrap();
+    assert_eq!(opening[&ZERO], expected);
+    assert_eq!(
+        opening[&TWO],
+        expected[..expected.len() - usize::from(!short)]
+    );
     s.run(94)?;
     if !short && alg == "paxos" {
         s.client_message(ADA, json!({"lookup":ask(2)["name"],"lookup_via":VIA}))?;
@@ -64,13 +81,84 @@ fn film(alg: &str, short: bool, replace: bool) -> Result<Tape> {
         replay::timed(&t, Mode::Strict, scenarios::timed_factory)?.uncertified_answers,
         0
     );
-    assert_eq!(pages::check(&t), Ok(()));
+    let books = pages::entries(&t).unwrap();
+    assert_eq!(books[&ZERO], expected);
+    assert_eq!(books[&NodeId(1)], expected);
+    if alg == "raft" || replace || short {
+        assert_eq!(books[&TWO], expected);
+    } else {
+        assert_eq!(books[&TWO], opening[&TWO]);
+    }
     for n in &t.projection.header.as_ref().unwrap().nodes {
         scenarios::timed_factory(n, &t.projection.persistent[&n.node])?;
     }
     Ok(t)
 }
 
+// Only the first term in these films: no truncation, replacement
+// of Zero or One, or competing term. Read disk appends, not pages.
+// Check the follower's disk at Send and credit Zero only at dispatch.
+fn raft_target(t: &Tape) -> Vec<Value> {
+    let mut logs = [vec![], vec![]];
+    let mut votes = [false; 2];
+    let mut terms = [0; 2];
+    let mut leader = false;
+    let mut through = 0;
+    for r in &t.rows {
+        let f = &r.fields;
+        if r.what == "crash" {
+            assert_eq!(f["node"], TWO.0);
+        }
+        if r.what == "result" && f["outcome"] == "fulfilled" && f["node"].as_u64().unwrap() < 2 {
+            let n = f["node"].as_u64().unwrap() as usize;
+            if r.why == "save"
+                && let Some(p) = f["record"].get("protocol")
+            {
+                assert_eq!(p["term"], 1);
+                match p["record"].as_str().unwrap() {
+                    "current_term" => terms[n] = 1,
+                    "cleared_vote" => votes[n] = false,
+                    "voted_for" => {
+                        assert_eq!(p["voted_for"], 0);
+                        votes[n] = true;
+                    }
+                    "tagged_log_append" => {
+                        assert!(leader);
+                        logs[n].push(p["entry"].clone());
+                    }
+                    other => panic!("not an append-only opening: {other}"),
+                }
+            }
+            if r.why == "send" && n == 1 && f["to"] == 0 {
+                let m = &f["message"];
+                match m["type"].as_str().unwrap() {
+                    "request_vote_response" => {
+                        assert_eq!(terms, [1, 1]);
+                        assert_eq!(votes, [true, true]);
+                    }
+                    "append_entries_response" if m["success"] == true => {
+                        let len = m["match_index"].as_u64().unwrap() as usize + 1;
+                        assert_eq!(logs[0][..len], logs[1][..len]);
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if r.what == "dispatch" && r.why == "message" && f["from"] == 1 && f["to"] == 0 {
+            let m = &f["message"];
+            if m == &json!({"type":"request_vote_response","term":1,"voter":1,"granted":true}) {
+                leader = true;
+            }
+            if m["type"] == "append_entries_response" && m["success"] == true {
+                assert!(leader);
+                assert_eq!(m["term"], 1);
+                assert_eq!(m["follower"], 1);
+                through = through.max(m["match_index"].as_u64().unwrap() as usize + 1);
+            }
+        }
+    }
+    logs[0][..through].to_vec()
+}
 #[test]
 fn quiet_cycle() -> Result<()> {
     let replace = film("paxos", false, true)?;
@@ -190,7 +278,7 @@ fn raft_teaches_on_the_first_message() -> Result<()> {
             .projection
             .timed_inputs
             .values()
-            .find(|i| i.to == TWO && i.observed_at.0 >= 45)
+            .find(|i| i.to == TWO && i.observed_at.0 > 42)
             .unwrap();
         assert_eq!((i.observed_at.0, i.input_id.0), (45, 56));
         let entries = if long {
