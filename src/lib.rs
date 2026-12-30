@@ -10,6 +10,7 @@ pub mod progress;
 pub mod projection;
 pub mod raft;
 mod raft_time;
+pub mod release;
 pub mod replacement_paxos;
 pub mod replacement_raft;
 pub mod replay;
